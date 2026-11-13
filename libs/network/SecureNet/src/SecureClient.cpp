@@ -1,6 +1,7 @@
 #include "SecureClient.h"
 
 #include <WiFi.h>
+#include <Network.h>
 
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
@@ -12,6 +13,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
+#include <wolfssl/internal.h>
+#endif
 #endif
 
 namespace freeink {
@@ -32,6 +36,13 @@ void SecureClient::setInsecure() { _insecure = true; }
 #if defined(FREEINK_NET_WOLFSSL)
 
 namespace {
+#if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
+// Admission only, never an allocator hook or a buffer loan. One connection
+// reserves proactively; others retain their existing on-demand allocation path.
+std::atomic<SecureClient*> recordReservationOwner{nullptr};
+constexpr int kFullRecordCapacity = (1 << 14) + 256 + 64;
+#endif
+
 // Bridge wolfSSL's I/O to the underlying WiFiClient transport.
 int wcSend(WOLFSSL* /*ssl*/, char* buf, int sz, void* ctx) {
   auto* t = static_cast<WiFiClient*>(ctx);
@@ -179,6 +190,7 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   const uint32_t timeoutMs = getTimeout();
   if (abortRequested()) return 0;
   _transport.setConnectionTimeout(timeoutMs);
+  _tcpConnected = false;
   const uint32_t tcpStart = millis();
   // Resolved here rather than inside WiFiClient::connect, so a slow connect can be split
   // into the lookup and the SYN exchange.
@@ -199,6 +211,7 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     return 0;
   }
   _tcpMs = millis() - tcpStart;  // includes DNS: WiFiClient::connect resolves the name
+  _tcpConnected = true;
   if (abortRequested()) {
     _transport.stop();
     return 0;
@@ -321,6 +334,31 @@ void SecureClient::failHandshake() {
   if (poisoned) dropSession();
 }
 
+void SecureClient::reserveFullRecord() {
+#if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
+  auto* ssl = static_cast<WOLFSSL*>(_ssl);
+  if (!_connected || !ssl) return;
+#ifdef HAVE_MAX_FRAGMENT
+  if (ssl->max_fragment < MAX_RECORD_SIZE) return;
+#endif
+  const auto& input = ssl->buffers.inputBuffer;
+  // Do not relocate unread ciphertext or a buffer still referenced by plaintext.
+  // Normal wolfSSL reads will consume it and grow on demand if necessary.
+  if (input.bufferSize >= kFullRecordCapacity || input.length != input.idx ||
+      ssl->buffers.clearOutputBuffer.length != 0) return;
+  SecureClient* expected = nullptr;
+  if (!recordReservationOwner.compare_exchange_strong(expected, this)) return;
+  // ~16.7 KB is too large for a task stack or permanent DRAM. GrowInputBuffer
+  // allocates through wolfSSL's own allocator and transfers ownership to ssl;
+  // the consumer's retention patch reuses it until wolfSSL_free().
+  if (GrowInputBuffer(ssl, kFullRecordCapacity, 0) != 0) {
+    recordReservationOwner.store(nullptr);
+    if (Serial) Serial.printf("[SecureClient] no full-record buffer, max block %u\n",
+                              (unsigned)ESP.getMaxAllocHeap());
+  }
+#endif
+}
+
 bool SecureClient::abortRequested() {
   if (!_shouldAbort || !_shouldAbort()) return false;
   _aborted = true;
@@ -332,6 +370,8 @@ int SecureClient::connect(const char* host, uint16_t port) {
   // reads one verdict.
   _lastHandshakeErr = 0;
   _aborted = false;
+  stop();
+  if (abortRequested()) return 0;
   // Negotiate the highest mutually supported version rather than pinning TLS 1.3:
   // self-hosted / Let's Encrypt nginx often tops out at TLS 1.2, and a 1.3-only
   // client fails those handshakes outright. v23 still selects 1.3 when the peer
@@ -339,7 +379,7 @@ int SecureClient::connect(const char* host, uint16_t port) {
   if (connectWithMethod(host, port, wolfSSLv23_client_method(), "auto")) return 1;
   // A socket that never opened gains nothing from another ClientHello; retrying would
   // only wait out the connect timeout a second time.
-  if (_aborted || _tcpFailed) return 0;
+  if (_aborted || _tcpFailed || !_tcpConnected) return 0;
 
   // Some TLS 1.2-only servers are intolerant of a TLS 1.3-capable ClientHello
   // and abort with a fatal handshake_failure alert. Retry with an explicit
@@ -404,6 +444,11 @@ void SecureClient::stop() {
     wolfSSL_free(static_cast<WOLFSSL*>(_ssl));
     _ssl = nullptr;
   }
+#if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
+  // Release admission only after wolfSSL has freed its connection-owned memory.
+  SecureClient* expected = this;
+  recordReservationOwner.compare_exchange_strong(expected, nullptr);
+#endif
   if (_ctx) {
     wolfSSL_CTX_free(static_cast<WOLFSSL_CTX*>(_ctx));
     _ctx = nullptr;
@@ -596,6 +641,13 @@ bool SecureClient::restoreSession(const char* host, uint16_t port) {
 void SecureClient::failHandshake() { stop(); }
 
 #endif
+
+bool hostResolves(const char* host) {
+  IPAddress ip;
+  if (Network.hostByName(host, ip) == 1) return true;
+  if (Serial) Serial.printf("[SecureNet] DNS lookup failed: %s\n", host);
+  return false;
+}
 
 // --- transport-agnostic single-byte helpers (shared) ---
 size_t SecureClient::write(uint8_t b) { return write(&b, 1); }

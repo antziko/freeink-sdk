@@ -33,11 +33,11 @@ The original pin map and controller details came from stock-firmware analysis
 | Panel | **UC8279C**, **768 × 552** (2 bpp), BUSY active-low |
 | Panel RAM | 768 × **600**; host FB is 768×552 sent **bottom-up**, then 48 white rows |
 | Framebuffer | 52,992 bytes (768/8 × 552); grayscale planes 52,992 B each, lazy from PSRAM |
-| Display SPI | SCLK 42, MOSI 45, CS 21, DC 14, RST 13, BUSY 41, PWR-EN 6 · **20 MHz** |
-| MicroSD | dedicated **HSPI** bus: SCLK 39, MISO 40, MOSI 38, CS 47 · 20 MHz |
+| Display SPI | SCLK 42, MOSI 45, CS 21, DC 14, RST 13, BUSY 41 · **20 MHz** |
+| MicroSD | dedicated **HSPI** bus: SCLK 39, MISO 40, MOSI 38, CS 47 · 20 MHz; power enable GPIO6 (active-low) on units with the CW2015 gauge, otherwise GPIO6 is left HIGH |
 | Buttons | UP 5 and DOWN 7 active-low; POWER 8 active-high with INPUT_PULLDOWN |
-| Battery | ADC GPIO 10, charge-status GPIO 11, divider ×1.559 |
-| Touch | **GSLX680** — SDA 2, SCL 1, RST 3, addr 0x40. Firmware blob uploaded at boot (`gsl/EegoA4GslFirmware.h`, extracted + hash-verified); backend in InputManager. |
+| Battery | **CW2015** fuel gauge at I²C 0x62 on SDA 2 / SCL 1 (shared with touch and RTC), probed at runtime; ADC GPIO 10 (divider ×1.559) when the gauge does not answer. Charge status GPIO 11 |
+| Touch | **GSLX680** — SDA 2, SCL 1, RST 3, addr 0x40. Firmware blob uploaded at boot (`gsl/EegoA4GslFirmware.h`, extracted + hash-verified); backend in InputManager, with a multi-touch snapshot mirroring the GT911 contract (track IDs from each record's high nibble, up to 4 stored / 5 reported contacts). |
 | Touch mapping | Calibration in `pollGslx680` returns panel-native X 0..767 / Y 0..551; profile swap/flip disabled |
 | Screen key | GSL sentinel `rawX=0x03a0, rawY=0x1020`; short press = Back, 700 ms hold = Home |
 | RTC | **PCF8563** at 0x51, on the **shared touch I2C bus** (SDA 2 / SCL 1), 400 kHz |
@@ -54,9 +54,46 @@ B/W paint after initialization uses the full waveform to clear unknown glass sta
 After grayscale, the next B/W paint seeds the old plane with the inverse of the
 target so every pixel is driven with the requested waveform. Each B/W paint then
 copies the displayed frame into the old plane for the next differential update.
-Grayscale is rendered from two lazily-allocated PSRAM planes (LSB/MSB); if
-allocation fails the driver leaves the existing B/W image up and never falls back
-to internal DRAM.
+Anti-aliased (overlay) pages use stock V1.0.3's reader "Gray3" path. The B/W
+base is stashed undisplayed; with its gray masks it becomes one three-level
+frame (white / middle / black), sent as a per-pixel transition from the
+previous Gray3 frame in a single refresh: unchanged white and middle pixels
+hold, black is re-driven, and only changed pixels are cleared or nudged. A
+cleanup request (non-FAST base) shows the page with black and white swapped,
+then the page itself. After a B/W screen or four-gray image there is no
+Gray3 history: the next page shows its base with a normal B/W refresh, which
+fully clears the previous screen, and its grays follow as a Gray3 transition
+from that base.
+
+Full images (absolute/direct planes) follow the stock V1.0.3 lockscreen
+sequence. First a pre-clear in the B/W session: black to DTM2, no DTM1 write,
+and two refreshes with the GC waveform at half its frame counts. Then the
+stock four-gray waveform (five 42-byte records) with planes MSB to DTM1 and
+LSB to DTM2, so black/dark/light/white are 00/01/10/11. The white record
+(0x21) has its last two white pulses lengthened to 6 frames (stock 0x81,
+0x82 become 0x86, 0x86). DTM1 is seeded white again before power-off.
+
+Gray3 page turns keep the panel powered, as stock V1.1.3 does for its whole
+reader session; powering off after every anti-aliased page let it drift and
+ghost while it sat. Every other refresh powers the panel off afterwards, and
+a B/W refresh, four-gray image or deep sleep powers a held panel off first.
+Leaving it powered between those refreshes made later four-gray images show
+earlier screens as ghosts.
+
+Gray3 pages and four-gray images use the stock V1.0.3 gray session
+(PWR 03 00 72 72, VCOM_DC 0x32). B/W uses stronger rails
+(PWR 43 00 78 78 17) because UI screens change with fast refreshes, with the
+stock VCOM_DC 0x32 restored for idle stability. The earlier 0x24 setting caused
+idle fuzzing, and a unit using the later 0x26 setting was reported to gray on
+Home while idle. This restoration needs physical idle validation and a check
+for the previously observed B/W-to-gray cut-outs and ghosting at 0x32.
+Every session uses gate/source 00 00 00 00 and seeds
+DTM1 white before power-on.
+Full refresh uses the stock GC waveform (0x50 = 0x97); fast refresh
+uses the stock production "DU-factory-previous" waveform (0x50 = 0xd7), both
+49-byte records. The planes are
+lazily allocated, PSRAM first; if allocation fails the driver leaves the
+existing B/W image up.
 
 ## SDK integration
 
@@ -69,8 +106,27 @@ Build with `-DFREEINK_DEVICE_EEGO_A4=1`; see the `eego_a4` environment in
   external Full/Fast/Gray LUTs, bottom-up scan, and padding to 600 panel RAM rows.
 - `InputManager` uploads the GSLX680 firmware and applies calibration in
   `pollGslx680`, returning panel-native coordinates without a second profile transform.
+- `BatteryMonitor` probes the CW2015 once. When it answers, a sleeping gauge is
+  woken and the 64-byte BATINFO battery profile is compared with the stock
+  3.7 V 2000 mAh profile; an empty or different profile is uploaded (profile
+  bytes, CONFIG update flag, MODE power-on reset) and read back. Voltage is
+  VCELL × 305 µV; the percentage is the gauge SOC rounded, plus one, capped at
+  100, matching the stock battery icon. Samples outside 2500–4500 mV or above
+  100% are rejected. When the gauge does not answer, the ADC pin is used.
+  Charging comes from GPIO 11; the gauge cannot observe it.
+  GPIO6 depends on the unit. On units whose CW2015 answers, it is the SD
+  card's active-low power enable, as stock V1.0.3 drives it; held HIGH, the
+  card does not answer. On a tested unlit unit without the gauge, the GPIO10
+  ADC reads the battery only with GPIO6 HIGH (a 40-minute trace showed about
+  4.12 to 4.08 V). Before mounting the card, `SDCardManager` checks for the
+  gauge at 0x62: if it answers, GPIO6 becomes the SD power enable and display
+  initialization leaves it alone; otherwise display initialization drives it
+  HIGH. The profile describes the gauge-less case.
 - `FrontlightManager` probes the optional LM3630A through
   `BoardProfile::i2cFrontlight`. The profile's PWM frontlight field is `NO_FRONTLIGHT`.
+  The controller is fitted on some unlit units too, so a unit the stock
+  firmware lists as unlit (by device UID, the low 24 bits of the factory MAC)
+  reports no frontlight even when the controller answers.
 
 ## Open items (need a physical unit)
 
@@ -89,8 +145,14 @@ Build with `-DFREEINK_DEVICE_EEGO_A4=1`; see the `eego_a4` environment in
   phantom presses. Charge-status GPIO11 is active-high in the profile.
 - Validate GSLX680 touch on hardware: the firmware blob is byte-verified (SHA-256
   `076ac8…`) and the init/read sequence is RE-derived, but the
-  panel-native calibration needs a corner-tap check.
+  panel-native calibration needs a corner-tap check. Multi-finger frames (track
+  IDs, counts up to 5) are host-model-tested only — validate 2-/3-finger
+  reports on real glass.
 - Standby current with the GPIO4 latch + GPIO3-low sequence.
+- CW2015 on hardware: the stock profile and register sequence are recovered
+  from stock V1.0.3 and match a live unit's resident profile byte for byte, but
+  the SDK's upload path has only run against a host model. ADC fallback has
+  been tested on an unlit unit with GPIO6 HIGH; other revisions need checking.
 
 ## Provenance
 

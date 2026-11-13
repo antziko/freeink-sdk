@@ -33,12 +33,18 @@ bool tagHas(const char* tag, size_t len, const char* token) {
 bool tagAttr(const char* tag, size_t len, const char* attr, std::string* out) {
   const size_t alen = strlen(attr);
   for (size_t i = 1; i + alen + 2 < len; i++) {
-    if (memcmp(tag + i, attr, alen) != 0 || tag[i + alen] != '=') continue;
+    if (memcmp(tag + i, attr, alen) != 0) continue;
     const char before = tag[i - 1];
     if (before != ' ' && before != '\t' && before != '\r' && before != '\n') continue;
-    const char quote = tag[i + alen + 1];
+    size_t pos = i + alen;
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (pos < len && space(tag[pos])) ++pos;
+    if (pos == len || tag[pos++] != '=') continue;
+    while (pos < len && space(tag[pos])) ++pos;
+    if (pos == len) return false;
+    const char quote = tag[pos++];
     if (quote != '"' && quote != '\'') continue;
-    const char* start = tag + i + alen + 2;
+    const char* start = tag + pos;
     const char* end = static_cast<const char*>(memchr(start, quote, len - (start - tag)));
     if (!end) return false;
     out->assign(start, static_cast<size_t>(end - start));
@@ -389,19 +395,23 @@ bool ProtectedBook::scanEncryptionXml(ByteSource& source, const ZipEntryInfo& en
   };
   auto handleTag = [&](const char* tag, size_t len) {
     if (len < 3 || tag[1] == '/' || tag[1] == '?' || tag[1] == '!') return;
+    const bool method = tagHas(tag, len, "EncryptionMethod");
+    const bool cipherRef = !method && tagHas(tag, len, "CipherReference");
+    const bool compression = !method && !cipherRef && tagHas(tag, len, "Compression");
+    if (!method && !cipherRef && !compression) return;
     // An attribute value is never longer than its tag; this keeps `value`
-    // inside its reservation.
+    // inside its reservation. Tags we never read attributes from may be longer.
     if (len > value.capacity()) {
       malformed = true;
       return;
     }
-    if (tagHas(tag, len, "EncryptionMethod")) {
+    if (method) {
       pendingCipher = 0;
       if (tagAttr(tag, len, "Algorithm", &value)) {
         if (value.find("aes128-cbc") != std::string::npos) pendingCipher = 128;
         if (value.find("aes256-cbc") != std::string::npos) pendingCipher = 256;
       }
-    } else if (tagHas(tag, len, "CipherReference")) {
+    } else if (cipherRef) {
       if (pendingCipher != 0 && tagAttr(tag, len, "URI", &value) && !value.empty()) {
         lastHash = fnv1a64(value.data(), value.size());
         haveLast = true;
@@ -410,7 +420,7 @@ bool ProtectedBook::scanEncryptionXml(ByteSource& source, const ZipEntryInfo& en
         if (pendingCipher == 256) aes256_ = true;
       }
       pendingCipher = 0;
-    } else if (tagHas(tag, len, "Compression")) {
+    } else if (compression) {
       // Per-entry compression property (LCP): Method="0" means the plaintext
       // is not deflated. Follows the entry's CipherReference in the manifest.
       if (haveLast && tagAttr(tag, len, "Method", &value) && value == "0") {
