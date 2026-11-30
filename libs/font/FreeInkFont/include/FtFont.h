@@ -15,8 +15,8 @@
 // surfaced to a renderer as regular/bold/italic/bold-italic.
 //
 // Memory: the font file bytes are BORROWED (PSRAM / resident buffer) and must
-// outlive the FtFont. FreeType owns the glyph slot, so rasterize() returns a
-// bitmap valid until the next rasterize() on this face (the RasterFont contract);
+// outlive the FtFont. rasterize() returns a bitmap in this FtFont's own buffer,
+// valid until its next rasterize() (the RasterFont contract);
 // no external glyph arena is needed. FreeType's own allocations are routed to
 // PSRAM (when present) via a custom FT_Memory — see ensureLib() in FtFont.cpp
 // and FontAlloc.h.
@@ -166,6 +166,22 @@ class FtFont : public RasterFont {
   bool lineMetrics26_6(uint32_t pixelSize26_6, LineMetrics& out);
   const GlyphBitmap* rasterize26_6(uint32_t codepoint, uint32_t pixelSize26_6);
   const GlyphBitmap* rasterizeGlyph26_6(GlyphId glyph, uint32_t pixelSize26_6);
+  // Linear (unhinted) advance of the glyph the last metrics/rasterize call loaded, in 26.6 —
+  // the value metricsGlyph26_6 reports, without loading the glyph a second time.
+  int32_t lastLinearAdvance26_6() const;
+
+  // FtFonts using this one's FreeType face (1 = private). FtFonts over the same source and
+  // style share one face, so a further size costs an FT_Size, not the face's tables.
+  int faceUsers() const;
+
+  // Holds the lock every FtFont takes around FreeType, for a caller that must change what a
+  // streamed face's read function reads (e.g. free a cache behind it) with no read in flight.
+  struct LibraryLock {
+    LibraryLock();
+    ~LibraryLock();
+    LibraryLock(const LibraryLock&) = delete;
+    LibraryLock& operator=(const LibraryLock&) = delete;
+  };
 
   int16_t advance(uint32_t codepoint, uint16_t sizePx, uint8_t styleFlags) override;
   int16_t lineHeight(uint16_t sizePx) override;
@@ -225,7 +241,11 @@ class FtFont : public RasterFont {
   bool loadGlyph(GlyphId glyph, uint32_t pixelSize26_6);
   void applyGlobalProperties() const;  // FT_Property_Set, called right before each FT_Load_Glyph
 
-  bool finishInit(uint16_t sizePx, int weight, bool italic);  // shared tail of init/initStream
+  // Shared tail of init/initStream for a newly opened face: style axes, publish for sharing, size.
+  bool finishInit(uint16_t sizePx, int weight, bool italic, uintptr_t key1, uintptr_t key2);
+  bool attachShared(int index, uint16_t sizePx);  // join a face another FtFont opened
+  bool finishSize(uint16_t sizePx);               // this FtFont's own FT_Size
+  void releaseFace();                             // drop the size, and the face if last user
   void ensureGsubLoaded();
   void ensureGposLoaded();
 
@@ -241,6 +261,11 @@ class FtFont : public RasterFont {
   FtFaceHandle face_ = nullptr;
   void* stream_ = nullptr;     // FT_StreamRec* for the streamed path (owned)
   void* streamCtx_ = nullptr;  // {ReadFn, ctx} for the streamed path (owned)
+  void* size_ = nullptr;       // FT_Size of this FtFont (the face may be shared)
+  int8_t shared_ = -1;         // shared-face table entry, or -1 when the face is private
+  uint8_t* bmpBuf_ = nullptr;  // this FtFont's copy of the last rasterized coverage
+  size_t bmpBufCap_ = 0;
+  int32_t lastLinearAdvance26_6_ = 0;
   bool ready_ = false;
   bool obliqueShear_ = false;  // faux italic (no ital/slnt axis)
   bool emboldenBold_ = false;  // faux bold (static or no wght axis); per-glyph outline embolden

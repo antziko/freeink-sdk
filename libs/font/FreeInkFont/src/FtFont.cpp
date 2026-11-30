@@ -5,11 +5,13 @@
 #include FT_MODULE_H
 #include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
+#include FT_SIZES_H
 #include FT_TRUETYPE_TABLES_H
 
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <mutex>
 
 #include "FontAlloc.h"
 #include "Gpos.h"
@@ -211,6 +213,46 @@ unsigned long ftStreamIo(FT_Stream stream, unsigned long offset, unsigned char* 
 // The source (e.g. an SD file) is owned by the caller, not FreeType.
 void ftStreamClose(FT_Stream) {}
 
+// Every FreeType call goes through this one lock: FtFonts at different sizes share an FT_Face
+// (and every face shares g_lib), and a face is not safe to use from two tasks at once.
+// Recursive because public entry points call one another (advance -> metrics26_6 -> glyphId).
+std::recursive_mutex g_ftMutex;
+using FtLock = std::lock_guard<std::recursive_mutex>;
+
+// FT_Faces shared by every FtFont over the same source at the same style. A face's tables
+// (cmap, loca, hmtx, ...) are size-independent and, for a large CJK font, hundreds of KB; each
+// FtFont keeps only its own FT_Size. Keyed on the source identity (data pointer + length, or
+// read function + context) plus the design weight and italic flag applied at init.
+struct SharedFace {
+  FT_Face face = nullptr;
+  FT_StreamRec* stream = nullptr;  // streamed path; freed with the face
+  StreamCtx* sc = nullptr;
+  uintptr_t key1 = 0;
+  uintptr_t key2 = 0;
+  int weight = 0;
+  bool italic = false;
+  bool obliqueShear = false;
+  bool emboldenBold = false;
+  uint16_t refs = 0;
+};
+constexpr int kMaxSharedFaces = 12;
+SharedFace g_shared[kMaxSharedFaces];
+
+int findSharedFace(const uintptr_t key1, const uintptr_t key2, const int weight, const bool italic) {
+  for (int i = 0; i < kMaxSharedFaces; ++i) {
+    const SharedFace& s = g_shared[i];
+    if (s.refs && s.key1 == key1 && s.key2 == key2 && s.weight == weight && s.italic == italic) return i;
+  }
+  return -1;
+}
+
+int freeSharedSlot() {
+  for (int i = 0; i < kMaxSharedFaces; ++i) {
+    if (g_shared[i].refs == 0) return i;
+  }
+  return -1;
+}
+
 bool supportedFace(FT_Face face) {
   return face && FT_IS_SCALABLE(face) && FT_Select_Charmap(face, FT_ENCODING_UNICODE) == 0;
 }
@@ -253,6 +295,7 @@ FtFont::InspectResult FtFont::inspectMemory(const uint8_t* data, const uint32_t 
   if (familyCapacity && !family) return InspectResult::Unsupported;
   if (familyCapacity) family[0] = '\0';
   if (!data || !length) return InspectResult::Unsupported;
+  FtLock lock(g_ftMutex);
   if (!ensureLib()) return InspectResult::Unavailable;
 
   FT_Face face = nullptr;
@@ -270,6 +313,7 @@ FtFont::InspectResult FtFont::inspectStream(const ReadFn read, void* ctx, const 
   if (familyCapacity && !family) return InspectResult::Unsupported;
   if (familyCapacity) family[0] = '\0';
   if (!read || !fileSize) return InspectResult::Unsupported;
+  FtLock lock(g_ftMutex);
   if (!ensureLib()) return InspectResult::Unavailable;
 
   StreamCtx source{read, ctx, false};
@@ -294,15 +338,42 @@ FtFont::InspectResult FtFont::inspectStream(const ReadFn read, void* ctx, const 
 
 FtFont::~FtFont() { deinit(); }
 
-void FtFont::deinit() {
-  if (face_) {
-    FT_Done_Face(static_cast<FT_Face>(face_));
-    face_ = nullptr;
+void FtFont::releaseFace() {
+  if (size_) {
+    FT_Done_Size(static_cast<FT_Size>(size_));
+    size_ = nullptr;
   }
+  if (face_ && shared_ >= 0) {
+    SharedFace& s = g_shared[shared_];
+    if (--s.refs == 0) {
+      FT_Done_Face(s.face);
+      fontFree(s.stream);
+      fontFree(s.sc);
+      s = SharedFace{};
+    }
+  } else if (face_) {
+    FT_Done_Face(static_cast<FT_Face>(face_));
+  }
+  face_ = nullptr;
+  shared_ = -1;
   fontFree(stream_);
   stream_ = nullptr;
   fontFree(streamCtx_);
   streamCtx_ = nullptr;
+}
+
+FtFont::LibraryLock::LibraryLock() { g_ftMutex.lock(); }
+FtFont::LibraryLock::~LibraryLock() { g_ftMutex.unlock(); }
+
+int FtFont::faceUsers() const {
+  FtLock lock(g_ftMutex);
+  if (!face_) return 0;
+  return shared_ >= 0 ? g_shared[shared_].refs : 1;
+}
+
+void FtFont::deinit() {
+  FtLock lock(g_ftMutex);
+  releaseFace();
   ready_ = false;
   lastGlyphFailure_ = GlyphFailure::None;
   lastGlyphError_ = 0;
@@ -312,6 +383,10 @@ void FtFont::deinit() {
   obliqueShear_ = false;
   options_ = RenderOptions{};
   freeMonoBuffer();
+  fontFree(bmpBuf_);
+  bmpBuf_ = nullptr;
+  bmpBufCap_ = 0;
+  lastLinearAdvance26_6_ = 0;
   // Glyph IDs are face-local: a stale GSUB table cached from the PREVIOUS
   // face would resolve the new face's glyph IDs against the wrong font,
   // silently either finding nothing or (worse) matching a coincidentally
@@ -370,6 +445,7 @@ bool FtFont::init(const uint8_t* data, const uint32_t len, const uint16_t sizePx
   // IDs against the wrong font. This also closes a pre-existing leak: a
   // second init() without deinit() previously dropped the old FT_Face
   // without ever calling FT_Done_Face on it.
+  FtLock lock(g_ftMutex);
   deinit();
   FT_Error libraryError = 0;
   if (!ensureLib(&libraryError)) {
@@ -383,6 +459,10 @@ bool FtFont::init(const uint8_t* data, const uint32_t len, const uint16_t sizePx
   }
   fontData_ = data;
   fontDataSize_ = len;
+  const uintptr_t key1 = reinterpret_cast<uintptr_t>(data);
+  const uintptr_t key2 = len;
+  const int existing = findSharedFace(key1, key2, weight, italic);
+  if (existing >= 0) return attachShared(existing, sizePx);
   FT_Face face = nullptr;
   const FT_Error error = FT_New_Memory_Face(g_lib, data, static_cast<FT_Long>(len), 0, &face);
   if (error != 0) {
@@ -393,11 +473,12 @@ bool FtFont::init(const uint8_t* data, const uint32_t len, const uint16_t sizePx
     return false;
   }
   face_ = face;
-  return finishInit(sizePx, weight, italic);
+  return finishInit(sizePx, weight, italic, key1, key2);
 }
 
 bool FtFont::initStream(const ReadFn read, void* ctx, const unsigned long fileSize, const uint16_t sizePx,
                         const int weight, const bool italic) {
+  FtLock lock(g_ftMutex);
   deinit();  // see the comment in init() — same reasoning applies here
   FT_Error libraryError = 0;
   if (!ensureLib(&libraryError)) {
@@ -409,6 +490,10 @@ bool FtFont::initStream(const ReadFn read, void* ctx, const unsigned long fileSi
     lastInitFailure_ = InitFailure::Source;
     return false;
   }
+  const uintptr_t key1 = reinterpret_cast<uintptr_t>(read);
+  const uintptr_t key2 = reinterpret_cast<uintptr_t>(ctx);
+  const int existing = findSharedFace(key1, key2, weight, italic);
+  if (existing >= 0) return attachShared(existing, sizePx);
 
   // These wrappers must outlive the face, so they use the configured font
   // allocator rather than a small task stack frame. Both allocations are
@@ -446,18 +531,62 @@ bool FtFont::initStream(const ReadFn read, void* ctx, const unsigned long fileSi
     return false;
   }
   face_ = face;
-  return finishInit(sizePx, weight, italic);
+  return finishInit(sizePx, weight, italic, key1, key2);
 }
 
-bool FtFont::finishInit(const uint16_t sizePx, const int weight, const bool italic) {
-  auto face = static_cast<FT_Face>(face_);
+bool FtFont::finishInit(const uint16_t sizePx, const int weight, const bool italic, const uintptr_t key1,
+                        const uintptr_t key2) {
   applyVariation(weight, italic);
+  // Publish the face for later FtFonts over the same source and style. With the table full it
+  // stays private to this FtFont, exactly as before sharing existed.
+  const int slot = freeSharedSlot();
+  if (slot >= 0) {
+    SharedFace& s = g_shared[slot];
+    s.face = static_cast<FT_Face>(face_);
+    s.stream = static_cast<FT_StreamRec*>(stream_);
+    s.sc = static_cast<StreamCtx*>(streamCtx_);
+    s.key1 = key1;
+    s.key2 = key2;
+    s.weight = weight;
+    s.italic = italic;
+    s.obliqueShear = obliqueShear_;
+    s.emboldenBold = emboldenBold_;
+    s.refs = 1;
+    shared_ = static_cast<int8_t>(slot);
+    stream_ = nullptr;  // the shared entry owns them now
+    streamCtx_ = nullptr;
+  }
+  return finishSize(sizePx);
+}
+
+bool FtFont::attachShared(const int index, const uint16_t sizePx) {
+  SharedFace& s = g_shared[index];
+  s.refs++;
+  shared_ = static_cast<int8_t>(index);
+  face_ = s.face;
+  obliqueShear_ = s.obliqueShear;
+  emboldenBold_ = s.emboldenBold;
+  return finishSize(sizePx);
+}
+
+bool FtFont::finishSize(const uint16_t sizePx) {
+  // A size object of this FtFont's own: sharers of the face each scale independently, and
+  // FT_Activate_Size before every use makes it the one FreeType reads (autofit keeps its scaled
+  // metrics per size too).
+  FT_Size size = nullptr;
+  const FT_Error sizeError = FT_New_Size(static_cast<FT_Face>(face_), &size);
+  if (sizeError != 0) {
+    lastInitFailure_ = InitFailure::Allocation;
+    lastInitError_ = sizeError;
+    releaseFace();
+    return false;
+  }
+  size_ = size;
   size26_6_ = 0;
   if (!ensureSize26_6(uint32_t(sizePx) * 64u)) {
     lastInitFailure_ = InitFailure::SetSize;
     lastInitError_ = lastGlyphError_;
-    FT_Done_Face(face);
-    face_ = nullptr;
+    releaseFace();
     return false;
   }
   ready_ = true;
@@ -578,6 +707,7 @@ const uint8_t* FtFont::expandMonoCoverage(const void* ftBitmapPtr) {
 
 bool FtFont::ensureSize26_6(const uint32_t pixelSize26_6) {
   if (!face_ || pixelSize26_6 < 64 || pixelSize26_6 > 0xFFFFFFu) return false;
+  if (size_) FT_Activate_Size(static_cast<FT_Size>(size_));
   if (pixelSize26_6 == size26_6_) return true;
   const FT_Error error = FT_Set_Char_Size(static_cast<FT_Face>(face_), pixelSize26_6, pixelSize26_6, 72, 72);
   if (error != 0) {
@@ -622,6 +752,7 @@ bool FtFont::loadGlyph(const GlyphId glyph, const uint32_t pixelSize26_6) {
     return false;
   }
   FT_GlyphSlot slot = face->glyph;
+  lastLinearAdvance26_6_ = fixed16_16To26_6(slot->linearHoriAdvance);
   const int64_t syntheticBold = emboldenBold_ ? int64_t(pixelSize26_6) / 26 : 0;
   const FT_Pos strength =
       static_cast<FT_Pos>(std::clamp<int64_t>(syntheticBold + options_.embolden26_6, INT32_MIN, INT32_MAX));
@@ -639,6 +770,7 @@ bool FtFont::loadGlyph(const GlyphId glyph, const uint32_t pixelSize26_6) {
 bool FtFont::hasGlyph(const uint32_t codepoint) const { return glyphId(codepoint) != 0; }
 
 FtFont::GlyphId FtFont::glyphId(const uint32_t codepoint) const {
+  FtLock lock(g_ftMutex);
   return ready_ ? FT_Get_Char_Index(static_cast<FT_Face>(face_), codepoint) : 0;
 }
 
@@ -647,6 +779,7 @@ bool FtFont::metrics26_6(const uint32_t codepoint, const uint32_t pixelSize26_6,
 }
 
 bool FtFont::metricsGlyph26_6(const GlyphId glyph, const uint32_t pixelSize26_6, GlyphMetrics& out) {
+  FtLock lock(g_ftMutex);
   out = GlyphMetrics{};
   if (!loadGlyph(glyph, pixelSize26_6)) return false;
   auto slot = static_cast<FT_Face>(face_)->glyph;
@@ -685,11 +818,14 @@ bool FtFont::metricsGlyph26_6(const GlyphId glyph, const uint32_t pixelSize26_6,
   return true;
 }
 
+int32_t FtFont::lastLinearAdvance26_6() const { return face_ ? lastLinearAdvance26_6_ : 0; }
+
 int32_t FtFont::kerning26_6(const uint32_t left, const uint32_t right, const uint32_t pixelSize26_6) {
   return kerningGlyphs26_6(glyphId(left), glyphId(right), pixelSize26_6);
 }
 
 int32_t FtFont::kerningGlyphs26_6(const GlyphId left, const GlyphId right, const uint32_t pixelSize26_6) {
+  FtLock lock(g_ftMutex);
   if (!left || !right || !ensureSize26_6(pixelSize26_6)) return 0;
   auto face = static_cast<FT_Face>(face_);
   if (FT_HAS_KERNING(face)) {
@@ -709,6 +845,7 @@ int32_t FtFont::kerningGlyphs26_6(const GlyphId left, const GlyphId right, const
 }
 
 bool FtFont::lineMetrics26_6(const uint32_t pixelSize26_6, LineMetrics& out) {
+  FtLock lock(g_ftMutex);
   out = LineMetrics{};
   if (!ensureSize26_6(pixelSize26_6)) return false;
   const auto& metrics = static_cast<FT_Face>(face_)->size->metrics;
@@ -835,6 +972,7 @@ void FtFont::ensureGposLoaded() {
 }
 
 uint32_t FtFont::ligatureGlyphId(const uint32_t* codepoints, const unsigned length) {
+  FtLock lock(g_ftMutex);
   if (!ready_ || codepoints == nullptr || length < 2 || length > 3) return 0;
   ensureGsubLoaded();
   if (!gsubTable_) return 0;
@@ -849,6 +987,7 @@ uint32_t FtFont::ligatureGlyphId(const uint32_t* codepoints, const unsigned leng
 }
 
 uint32_t FtFont::ligature(const uint32_t left, const uint32_t right, uint8_t) {
+  FtLock lock(g_ftMutex);
   if (!ready_) return 0;
   auto face = static_cast<FT_Face>(face_);
 
@@ -910,6 +1049,7 @@ const GlyphBitmap* FtFont::rasterize26_6(const uint32_t codepoint, const uint32_
 }
 
 const GlyphBitmap* FtFont::rasterizeGlyph26_6(const GlyphId glyph, const uint32_t pixelSize26_6) {
+  FtLock lock(g_ftMutex);
   if (!loadGlyph(glyph, pixelSize26_6)) return nullptr;
   FT_GlyphSlot s = static_cast<FT_Face>(face_)->glyph;
   if (s->format != FT_GLYPH_FORMAT_BITMAP) {
@@ -936,7 +1076,26 @@ const GlyphBitmap* FtFont::rasterizeGlyph26_6(const GlyphId glyph, const uint32_
     }
     glyph_.pixels = expanded;
   } else {
-    glyph_.pixels = s->bitmap.buffer;  // 8-bit alpha; valid until next load
+    // Copied out of the slot: the slot belongs to the face, which other FtFonts (other sizes)
+    // share, so its buffer is only this glyph's until the next load from any of them.
+    const size_t pixels = size_t(s->bitmap.width) * s->bitmap.rows;
+    if (pixels > bmpBufCap_) {
+      auto* grown = static_cast<uint8_t*>(fontAlloc(pixels));
+      if (!grown) {
+        lastGlyphFailure_ = GlyphFailure::BitmapBuffer;
+        return nullptr;
+      }
+      fontFree(bmpBuf_);
+      bmpBuf_ = grown;
+      bmpBufCap_ = pixels;
+    }
+    const int pitch = s->bitmap.pitch;
+    for (unsigned row = 0; row < s->bitmap.rows; ++row) {
+      const uint8_t* src = pitch >= 0 ? s->bitmap.buffer + size_t(row) * size_t(pitch)
+                                      : s->bitmap.buffer + size_t(s->bitmap.rows - 1 - row) * size_t(-pitch);
+      std::memcpy(bmpBuf_ + size_t(row) * s->bitmap.width, src, s->bitmap.width);
+    }
+    glyph_.pixels = bmpBuf_;  // 8-bit alpha; valid until this FtFont's next rasterize
   }
   glyph_.width = static_cast<uint16_t>(s->bitmap.width);
   glyph_.height = static_cast<uint16_t>(s->bitmap.rows);
