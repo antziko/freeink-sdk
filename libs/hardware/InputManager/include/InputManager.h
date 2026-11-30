@@ -272,6 +272,12 @@ class InputManager {
   // itself; the task owns the edge state. Drain with popPress() instead.
   void beginAsync(uint8_t taskPriority = 2, uint32_t pollMs = 15, uint8_t queueLen = 32);
 
+  // Samples the touch controller between update() calls, for a host whose loop is parked in a
+  // long wait (an e-paper refresh). Touch edges raised here are kept and delivered by the next
+  // update() instead of being cleared by it, so a swipe or tap made during the wait is not lost.
+  // Buttons are not touched. Call from the same task as update().
+  void pumpTouch();
+
   // Pop the next latched button index (BTN_*) into `button`. Returns false when
   // no press is pending (or async polling was never started).
   bool popPress(uint8_t& button);
@@ -370,6 +376,14 @@ class InputManager {
   // Each driver's definitions exist only when its FREEINK_TOUCH_* flag is set.
   void beginTouch();
   uint8_t serviceTouch();  // runs the machine; returns synthesized button mask
+  // Touch one-shot events raised by pumpTouch() since the last update() (PUMPED_* bits).
+  uint8_t pumpedTouchEvents = 0;
+  static constexpr uint8_t PUMPED_PRESS = 1 << 0;
+  static constexpr uint8_t PUMPED_RELEASE = 1 << 1;
+  static constexpr uint8_t PUMPED_LONG = 1 << 2;
+  static constexpr uint8_t PUMPED_HOME = 1 << 3;
+  static constexpr uint8_t PUMPED_HOME_TAP = 1 << 4;
+  static constexpr uint8_t PUMPED_HOME_LONG = 1 << 5;
   void updateTouchFromIrq(unsigned long now,
                           int irqRaw);  // CHSC6x I2C poll + touch-bit gate
   void pollGt911(unsigned long now);    // GT911 polled read

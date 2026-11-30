@@ -614,15 +614,19 @@ void InputManager::update() {
 
   pressedEvents = 0;
   releasedEvents = 0;
-  touchPressedEvent = false;  // one-shot touch coord events, cleared each update()
-  touchReleasedEvent = false;
-  touchLongPressEvent = false;
+  // One-shot touch events, cleared each update() -- except those pumpTouch() raised since the
+  // last one, which this frame delivers.
+  const uint8_t pumped = pumpedTouchEvents;
+  pumpedTouchEvents = 0;
+  touchPressedEvent = (pumped & PUMPED_PRESS) != 0;
+  touchReleasedEvent = (pumped & PUMPED_RELEASE) != 0;
+  touchLongPressEvent = (pumped & PUMPED_LONG) != 0;
   multiTouchSwipeEvent = false;
   multiTouchRotationEvent = false;
   multiTouchPinchEvent = false;
-  touchHomeKeyEvent = false;
-  touchHomeKeyTapEvent = false;
-  touchHomeKeyLongEvent = false;
+  touchHomeKeyEvent = (pumped & PUMPED_HOME) != 0;
+  touchHomeKeyTapEvent = (pumped & PUMPED_HOME_TAP) != 0;
+  touchHomeKeyLongEvent = (pumped & PUMPED_HOME_LONG) != 0;
   updateToggleSwitch(currentTime);
 
   if (BoardConfig::ACTIVE.inputStyle == BoardConfig::InputStyle::DigitalConfirmBackHold) {
@@ -1422,6 +1426,41 @@ void InputManager::beginTouch() {
     esp_rom_printf("[touch] no driver for touch controller %u in this build (FREEINK_TOUCH_*); touch disabled\n",
                    static_cast<unsigned>(t.controller));
   }
+#endif
+}
+
+void InputManager::pumpTouch() {
+#if FREEINK_CAP_TOUCH
+  // The current frame keeps the events update() gave it: an edge raised here is parked in
+  // pumpedTouchEvents for the next update(), so it is never delivered twice. While the machine
+  // runs, the flags read as the frame's events plus the parked ones: a parked release is still
+  // an undelivered edge, and serviceTouch() must not drop the suppression latch on it (that let
+  // the lift after a screen long press arrive as a tap). A second contact completing before that
+  // update() replaces the first one's coordinates; the edges are what must not be lost.
+  const bool press = touchPressedEvent, release = touchReleasedEvent, longPress = touchLongPressEvent;
+  const bool home = touchHomeKeyEvent, homeTap = touchHomeKeyTapEvent, homeLong = touchHomeKeyLongEvent;
+  const uint8_t parked = pumpedTouchEvents;
+  touchPressedEvent = press || (parked & PUMPED_PRESS);
+  touchReleasedEvent = release || (parked & PUMPED_RELEASE);
+  touchLongPressEvent = longPress || (parked & PUMPED_LONG);
+  touchHomeKeyEvent = home || (parked & PUMPED_HOME);
+  touchHomeKeyTapEvent = homeTap || (parked & PUMPED_HOME_TAP);
+  touchHomeKeyLongEvent = homeLong || (parked & PUMPED_HOME_LONG);
+  const bool pendPress = touchPressedEvent, pendRelease = touchReleasedEvent, pendLong = touchLongPressEvent;
+  const bool pendHome = touchHomeKeyEvent, pendHomeTap = touchHomeKeyTapEvent, pendHomeLong = touchHomeKeyLongEvent;
+  (void)serviceTouch();
+  if (!pendPress && touchPressedEvent) pumpedTouchEvents |= PUMPED_PRESS;
+  if (!pendRelease && touchReleasedEvent) pumpedTouchEvents |= PUMPED_RELEASE;
+  if (!pendLong && touchLongPressEvent) pumpedTouchEvents |= PUMPED_LONG;
+  if (!pendHome && touchHomeKeyEvent) pumpedTouchEvents |= PUMPED_HOME;
+  if (!pendHomeTap && touchHomeKeyTapEvent) pumpedTouchEvents |= PUMPED_HOME_TAP;
+  if (!pendHomeLong && touchHomeKeyLongEvent) pumpedTouchEvents |= PUMPED_HOME_LONG;
+  touchPressedEvent = press;
+  touchReleasedEvent = release;
+  touchLongPressEvent = longPress;
+  touchHomeKeyEvent = home;
+  touchHomeKeyTapEvent = homeTap;
+  touchHomeKeyLongEvent = homeLong;
 #endif
 }
 
