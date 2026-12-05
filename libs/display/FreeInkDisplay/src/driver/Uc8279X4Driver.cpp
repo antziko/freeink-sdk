@@ -86,7 +86,9 @@ const uint8_t* selectImagePacket() {
 }
 
 const GrayLut* selectAaLuts() {
-  // Pro 0x02/0x03 use QY; Firmware 26110201 maps 0x67..0x69 to ZHX.
+  // Pro 0x02/0x03 use QY; Firmware 26110201 maps 0x67..0x69 to ZHX. X4C
+  // V7.1.21 points BOE 4.28 D/E (0x41/0x42) at the ZHX bank too, which the
+  // X4 Pro's BOE units also get here (not yet checked on X4 Pro glass).
   // Keep the established ZHX fallback for other boards and unknown IDs.
   const uint8_t v = BoardConfig::ACTIVE.displayControllerVariant;
   return (v == 0x02 || v == 0x03) ? kXtfAa02 : kXtfAa68;
@@ -286,11 +288,12 @@ void Uc8279X4Driver::initController(EpdBus& bus) {
 
   _isScreenOn = false;
   _grayRefreshedOnce = false;
+  _textVoltsSet = false;
 }
 
 void Uc8279X4Driver::begin(EpdBus& bus) {
-  _textAa.allocate((BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic()) &&
-                   _w == 800 && _h == 480);
+  _textAa.allocate(BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic(), _wb,
+                   _h);
   _directGrayOnPanel = false;
   _grayImagePass = false;
   _absoluteInput = false;
@@ -312,6 +315,9 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
 }
 
 void Uc8279X4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  // Leaving the reader: the first fast B/W screen after a text AA page runs one
+  // clean (Half) refresh, which clears the page's ghost from the new screen.
+  if (mode == RefreshMode::Fast && _textAa.onPanel() && !_readerRefresh) mode = RefreshMode::Half;
   // CrossPoint's AA path draws its B/W base with an ordinary Fast paint. Right
   // after an AA page, route that base through stock's non-flashing prev->current
   // transition instead of a plain DU — this keeps the gray edge charge in check
@@ -397,6 +403,9 @@ void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag) {
 }
 
 bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  // Leaving the reader: the first fast B/W screen after a text AA page runs one
+  // clean (Half) refresh, which clears the page's ghost from the new screen.
+  if (mode == RefreshMode::Fast && _textAa.onPanel() && !_readerRefresh) mode = RefreshMode::Half;
   _textAa.invalidate();
   const bool paintDestination = _directGrayOnPanel;
   _directGrayOnPanel = false;
@@ -750,16 +759,27 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
     if (!_textAa.compose()) { _textAa.invalidate(); _needFullClear = true; return; }
     bus.waitBusy("8279 text ready");
     const uint8_t variant = BoardConfig::ACTIVE.displayControllerVariant;
-    if (variant == 2 || variant == 3) {
+    // Firmware 26110201/26112401 write this block once, with the panel powered
+    // off, before the first one-pass refresh.
+    if ((variant == 2 || variant == 3) && !_textVoltsSet) {
+      if (_isScreenOn) {
+        bus.cmd(CMD_POWER_OFF);
+        bus.waitBusy("8279 text volts POF");
+        _isScreenOn = false;
+      }
+      _textVoltsSet = true;
       bus.cmd(0x01);
       const uint8_t volts[] = {0x43, 0, 0x78, 0x78, 0x17};
       bus.data(volts, sizeof(volts));
       bus.cmd(0x82);
       bus.data(0x26);
     }
+    // Firmware 26110201 writes PSR byte 1 = 0x48 on this path (0x4D on its B/W
+    // paths); 26112401 writes 0x48 on every UC8279 refresh.
+    const uint8_t textPsr1 = 0x48;
     bus.cmd(CMD_PANEL_SETTING);
     bus.data(_cfg.psr0);
-    bus.data(_cfg.psr1);
+    bus.data(textPsr1);
     bus.cmd(CMD_PFS);
     bus.data(0x20);
     bus.cmd(CMD_GATE_SCAN);
@@ -769,7 +789,9 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
     bus.cmd(0x2A);
     const uint8_t zero[3] = {};
     bus.data(zero, sizeof(zero));
-    const auto* bank = variant >= 0x67 && variant <= 0x69 ? kX4ProTextUc8279Zhx : kX4ProTextUc8279;
+    // QY panels (0x02/0x03) use the QY bank; ZHX (0x67..0x69) and BOE D/E
+    // (0x41/0x42) use ZHX, matching selectAaLuts().
+    const auto* bank = variant == 0x02 || variant == 0x03 ? kX4ProTextUc8279 : kX4ProTextUc8279Zhx;
     for (unsigned i = 0; i < 5; ++i) {
       bus.cmd(0x20 + i);
       bus.data(bank + i * 49, 49);
@@ -783,7 +805,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
     powerOnIfNeeded(bus, "8279 text power");
     bus.cmd(CMD_PANEL_SETTING);
     bus.data(_cfg.psr0);
-    bus.data(_cfg.psr1);
+    bus.data(textPsr1);
     bus.cmd(CMD_DISPLAY_REFRESH);
     bus.waitRefreshComplete("UC8279 one-pass text AA");
     if (bus.isBusy()) { _textAa.invalidate(); _needFullClear = true; return; }
@@ -826,6 +848,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
     bus.data(imagePacket + 6, 3);
     bus.cmd(0x82);
     bus.data(imagePacket[5]);
+    _textVoltsSet = false;  // the image packet replaced the text voltage block
     for (unsigned i = 0; i < 5; ++i) {
       bus.cmd(kQualityLutReg[i]);
       bus.data(imagePacket + 9 + i * GRAY_LUT_LEN, GRAY_LUT_LEN);

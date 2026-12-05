@@ -59,6 +59,18 @@ const char* InputManager::BUTTON_NAMES[] = {"Back", "Confirm", "Left", "Right", 
 namespace {
 int absInt(const int value) { return value < 0 ? -value : value; }
 
+#if FREEINK_DEVICE_ONEPAGE
+uint8_t readOnePageFrontButtons(const int8_t pin) {
+  if (pin < 0) return 0;
+  const int mv = analogReadMilliVolts(pin);
+  if (mv >= 2400 && mv <= 2800) return 1 << InputManager::BTN_BACK;
+  if (mv >= 1780 && mv <= 2140) return 1 << InputManager::BTN_LEFT;
+  if (mv >= 1140 && mv <= 1500) return 1 << InputManager::BTN_RIGHT;
+  if (mv >= 0 && mv <= 250) return 1 << InputManager::BTN_CONFIRM;
+  return 0;
+}
+#endif
+
 #if defined(TOUCH_PROBE_DEBUG)
 void touchDebugPrintf(const char* format, ...) {
   char buf[192];
@@ -188,17 +200,25 @@ void InputManager::readButtonAdc(ButtonAdcSample& group1, ButtonAdcSample& group
   group2.button = b2 >= 0 ? b2 + 4 : -1;  // map group-2 local 0/1 to BTN_UP / BTN_DOWN
 }
 
+bool InputManager::isAdcLadderPhysicallyPressed() {
+#if FREEINK_DEVICE_ONEPAGE
+  if (BoardConfig::ACTIVE.inputStyle == BoardConfig::InputStyle::OnePageAdcLadder) {
+    return readOnePageFrontButtons(BoardConfig::ACTIVE.input.adcLadderPin) != 0;
+  }
+#endif
+  ButtonAdcSample group1{}, group2{};
+  readButtonAdc(group1, group2);
+  // The Xteink ladder idles near 4095. Every button band sits below 3900.
+  constexpr int kIdleRailMin = 4000;
+  return (group1.raw >= 0 && group1.raw < kIdleRailMin) || (group2.raw >= 0 && group2.raw < kIdleRailMin);
+}
+
 uint8_t InputManager::getState() {
   uint8_t state = 0;
 
+#if FREEINK_DEVICE_ONEPAGE
   if (BoardConfig::ACTIVE.inputStyle == BoardConfig::InputStyle::OnePageAdcLadder) {
-    if (BoardConfig::ACTIVE.input.adcLadderPin >= 0) {
-      const int mv = analogReadMilliVolts(BoardConfig::ACTIVE.input.adcLadderPin);
-      if (mv >= 2400 && mv <= 2800)      state |= (1 << BTN_BACK);    // ~2592 mV
-      else if (mv >= 1780 && mv <= 2140) state |= (1 << BTN_LEFT);    // ~1956 mV
-      else if (mv >= 1140 && mv <= 1500) state |= (1 << BTN_RIGHT);   // ~1316 mV
-      else if (mv >= 0 && mv <= 250)     state |= (1 << BTN_CONFIRM); // ~0 mV (ENTER)
-    }
+    state = readOnePageFrontButtons(BoardConfig::ACTIVE.input.adcLadderPin);
     if (BoardConfig::ACTIVE.input.up >= 0 && digitalRead(BoardConfig::ACTIVE.input.up) == LOW) {
       state |= (1 << BTN_UP);
     }
@@ -215,6 +235,7 @@ uint8_t InputManager::getState() {
     if (s_buttonHook) state |= s_buttonHook();
     return state;
   }
+#endif
 
   if (BoardConfig::ACTIVE.inputStyle != BoardConfig::InputStyle::XteinkAdcLadder) {
     state = getDigitalState();
@@ -250,7 +271,7 @@ uint8_t InputManager::getState() {
 
 InputManager::ButtonHook InputManager::s_buttonHook = nullptr;
 
-#if FREEINK_DEVICE_PICCO
+#if FREEINK_DEVICE_PICCO && FREEINK_TOUCH_TMA525C
 namespace {
 uint16_t piccoReadReport(uint8_t addr, uint8_t* buf, uint16_t cap);
 bool piccoWaitInt(int8_t irq, unsigned long timeoutMs);
@@ -258,7 +279,7 @@ bool piccoWaitInt(int8_t irq, unsigned long timeoutMs);
 #endif
 
 bool InputManager::prepareForDeepSleep() {
-#if FREEINK_DEVICE_EEGO_A4
+#if FREEINK_DEVICE_EEGO_A4 && FREEINK_TOUCH_GSLX680
   if (const auto& t = BoardConfig::ACTIVE.touch; t.controller == BoardConfig::TouchController::Gslx680) {
     waitForTouchInit();  // a charger-only boot can sleep while the controller still boots
     const uint8_t halt = 0x88;
@@ -281,7 +302,7 @@ bool InputManager::prepareForDeepSleep() {
     return ok;
   }
 #endif
-#if FREEINK_DEVICE_PICCO
+#if FREEINK_DEVICE_PICCO && FREEINK_TOUCH_TMA525C
   if (const auto& t = BoardConfig::ACTIVE.touch;
       t.controller == BoardConfig::TouchController::Tma525c && t.i2cAddress != 0) {
     // Stock FUN_4200c730: SET_POWER(SLEEP) to command register 0x0005, wait
@@ -570,14 +591,18 @@ void InputManager::updateDigitalTwoButton(const unsigned long currentTime) {
   // press this update and the release on the next. Never write the event
   // masks directly — applyStateChange() assigns them from the state diff,
   // clobbering direct writes the same tick.
-  if (freeink::papermono::pollPowerButtonClicked(currentTime)) {
+  const bool pmicClicked = freeink::papermono::pollPowerButtonClicked(currentTime);
+  if (pmicClicked) {
     auxiliaryState |= static_cast<uint8_t>(1u << BTN_POWER);
   }
+  if ((auxiliaryState & (1u << BTN_POWER)) && !isPressed(BTN_POWER)) powerButtonClick = pmicClicked;
 #endif
 
   if (physical != twoButtonPhysicalState) {
     const uint8_t releasedPhysical = twoButtonPhysicalState;
-    const bool emitShort = physical == 0 && !twoButtonLongPressActive;
+    if (physical == 3) twoButtonChordSeen = true;
+    const bool emitShort = physical == 0 && !twoButtonLongPressActive && !twoButtonChordSeen;
+    if (physical == 0) twoButtonChordSeen = false;
 
     applyStateChange(auxiliaryState, currentTime);
     if (emitShort && (releasedPhysical == 1 || releasedPhysical == 2)) {
@@ -606,7 +631,13 @@ void InputManager::updateDigitalTwoButton(const unsigned long currentTime) {
     nextState |= static_cast<uint8_t>(1u << logical);
   }
   applyStateChange(nextState, currentTime);
-  if (pressedEvents & (1u << BTN_POWER)) powerButtonPressStart = twoButtonPressStart;
+  if (physical == 3 && twoButtonLongPressActive) {
+    powerButtonPressStart = twoButtonPressStart;
+#if FREEINK_DEVICE_PAPERMONO
+    // A chord can take over a PMIC pulse without a new logical press edge.
+    powerButtonClick = false;
+#endif
+  }
 }
 
 void InputManager::update() {
@@ -697,6 +728,9 @@ unsigned long InputManager::getHeldTime() const {
 }
 
 unsigned long InputManager::getPowerButtonHeldTime() const {
+#if FREEINK_DEVICE_PAPERMONO
+  if (powerButtonClick) return 0;
+#endif
   if (isPressed(BTN_POWER)) {
     return millis() - powerButtonPressStart;
   }
@@ -1553,10 +1587,11 @@ void InputManager::updateTouchFromIrq(const unsigned long now, const int irqRaw)
   // release deadline; once reads stop coming, the touch releases after a short
   // hold-over.
   (void)irqRaw;
-  if (now >= touchReadAt) {
+  if (static_cast<int32_t>(now - touchReadAt) >= 0) {
     touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
     TouchPoint point = {false, 0, 0, 0};
     if (readChsc6xPoint(point)) {
+      point.timestamp = now;  // the sample the long-press check subtracts from
       touchPoint = point;
       if (!touchPressed) {
         touchPressed = true;
@@ -1580,7 +1615,7 @@ void InputManager::updateTouchFromIrq(const unsigned long now, const int irqRaw)
     }
   }
 
-  if (touchPressed && now >= touchReleaseAt) {
+  if (touchPressed && static_cast<int32_t>(now - touchReleaseAt) >= 0) {
     touchPressed = false;
     touchReleasedEvent = true;
     lastTouchHeldDurationMs = now - touchDownPoint.timestamp;
@@ -1769,7 +1804,7 @@ void InputManager::beginCst816s() {
 
 void InputManager::pollCst816s(const unsigned long now) {
   const auto& t = BoardConfig::ACTIVE.touch;
-  if (now < touchReadAt) return;
+  if (static_cast<int32_t>(now - touchReadAt) < 0) return;
   touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
   const bool active = touchPressed || touchHomeKeyDown || cstVirtualButtons;
   const bool fresh = cstInterrupt || t.irq < 0 || digitalRead(t.irq) == LOW;
@@ -1852,7 +1887,7 @@ void InputManager::pollCst816s(const unsigned long now) {
 #if FREEINK_TOUCH_FT5X06
 void InputManager::pollFt5x06(const unsigned long now) {
   const auto& t = BoardConfig::ACTIVE.touch;
-  if (now < touchReadAt) return;
+  if (static_cast<int32_t>(now - touchReadAt) < 0) return;
   touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
 
   // The controller runs in interrupt-polling mode (G_MODE=0, set in begin),
@@ -2115,60 +2150,18 @@ void InputManager::gslInitBody() {
 #endif
 }
 
-// EEGO A4 stock factory touch calibration: four corner points fanned around a
-// centre point, each mapping a raw GSLX680 sample to a portrait screen pixel.
-// A sample is interpolated barycentrically inside the centre/corner/corner
-// triangle that contains it, then clamped to the 552x768 portrait screen.
-namespace {
-struct GslCalPoint {
-  int32_t rawX, rawY, screenX, screenY;
-};
-constexpr GslCalPoint GSL_CAL_CENTRE = {549, 337, 276, 306};
-constexpr GslCalPoint GSL_CAL_CORNERS[4] = {
-    {720, 94, 80, 168}, {694, 560, 472, 168}, {392, 558, 472, 444}, {374, 97, 80, 444}};
-
-int32_t roundedDiv(int64_t num, int64_t den) {
-  if (den < 0) {
-    num = -num;
-    den = -den;
-  }
-  return static_cast<int32_t>(num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den));
-}
-}  // namespace
-
+// EEGO A4 touch mapping: the digitizer is portrait (raw ~0..920 x 0..680) and
+// maps linearly onto the 552x768 portrait screen. The profile's raw range then
+// trims and rescales the result (fitted from hardware taps on known targets).
 void InputManager::gslCalibrate(const uint16_t rawX, const uint16_t rawY, int16_t& screenX, int16_t& screenY) {
-  const auto& c = GSL_CAL_CENTRE;
-  const int64_t dx = static_cast<int32_t>(rawX) - c.rawX;
-  const int64_t dy = static_cast<int32_t>(rawY) - c.rawY;
-  // The triangle whose two corners bracket the sample; the last one otherwise.
-  int a = 3;
-  int b = 0;
-  for (int i = 0; i < 4; ++i) {
-    const auto& p = GSL_CAL_CORNERS[i];
-    const auto& q = GSL_CAL_CORNERS[(i + 1) % 4];
-    const int64_t px = p.rawX - c.rawX, py = p.rawY - c.rawY;
-    const int64_t qx = q.rawX - c.rawX, qy = q.rawY - c.rawY;
-    if (px * dy - py * dx >= 0 && qy * dx - qx * dy >= 0) {
-      a = i;
-      b = (i + 1) % 4;
-      break;
-    }
-  }
-  const auto& p = GSL_CAL_CORNERS[a];
-  const auto& q = GSL_CAL_CORNERS[b];
-  const int64_t px = p.rawX - c.rawX, py = p.rawY - c.rawY;
-  const int64_t qx = q.rawX - c.rawX, qy = q.rawY - c.rawY;
-  const int64_t den = px * qy - qx * py;
-  const int64_t wp = dx * qy - qx * dy;  // weight of p, times den
-  const int64_t wq = px * dy - dx * py;  // weight of q, times den
-  const int32_t x = c.screenX + roundedDiv(wp * (p.screenX - c.screenX) + wq * (q.screenX - c.screenX), den);
-  const int32_t y = c.screenY + roundedDiv(wp * (p.screenY - c.screenY) + wq * (q.screenY - c.screenY), den);
-  screenX = static_cast<int16_t>(x < 0 ? 0 : (x > 551 ? 551 : x));
-  screenY = static_cast<int16_t>(y < 0 ? 0 : (y > 767 ? 767 : y));
+  const uint32_t limitedX = rawX > 920 ? 920 : rawX;
+  const uint32_t limitedY = rawY > 680 ? 680 : rawY;
+  screenX = static_cast<int16_t>(limitedY * 551 / 680);
+  screenY = static_cast<int16_t>((920 - limitedX) * 767 / 920);
 }
 
 void InputManager::pollGslx680(const unsigned long now) {
-  if (now < touchReadAt) return;
+  if (static_cast<int32_t>(now - touchReadAt) < 0) return;
   touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
 
   // Data register 0x80: byte 0 = finger count, then 4 bytes per finger.
@@ -2234,13 +2227,13 @@ void InputManager::pollGslx680(const unsigned long now) {
     if (sampleX == 0 && sampleY == 0) continue;
     // A Home-pad report can carry a low-X phantom contact. Filter it only
     // alongside the key sentinel: ordinary bottom-edge glass samples also
-    // have X < 64 after factory calibration (for example X=51 at y=720).
+    // have X < 64 (for example X=51 near the bottom of the screen).
     if (anyKey && sampleX < 64) continue;
     ++survived;
     if (stored < MAX_TOUCH_CONTACTS) {
-      // Stock factory calibration to portrait screen pixels, then into the
-      // panel-native frame (x = portrait y, y = 551 - portrait x). The
-      // profile's raw range can still trim the result.
+      // Portrait screen pixels, then into the panel-native frame (x =
+      // portrait y, y = 551 - portrait x). The profile's raw range trims
+      // and rescales the result onto the drawn image.
       int16_t screenX = 0;
       int16_t screenY = 0;
       gslCalibrate(sampleX, sampleY, screenX, screenY);
@@ -2418,6 +2411,31 @@ void InputManager::beginTma525c() {
   }
   touchDataEnabled = (mode == PICCO_MODE_APP);
   if (touchDataEnabled) {
+    // Explicitly leave HID sleep mode even when the controller already runs its app.
+    // Reuse the report buffer: touch/command reports may precede the power reply.
+    static constexpr uint8_t wakeCommand[] = {0x05, 0x00, 0x00, 0x08};
+    Wire.beginTransmission(t.i2cAddress);
+    Wire.write(wakeCommand, sizeof(wakeCommand));
+    const auto wakeStatus = Wire.endTransmission();
+    bool wakeAcknowledged = false;
+    const unsigned long wakeStartedAt = millis();
+    while (wakeStatus == 0 && millis() - wakeStartedAt < 500) {
+      const unsigned long elapsed = millis() - wakeStartedAt;
+      if (elapsed >= 500 || !piccoWaitInt(t.irq, 500 - elapsed)) break;
+      const uint16_t len = piccoReadReport(t.i2cAddress, buf, sizeof(buf));
+      if (len >= 5 && buf[2] == 0xF0 && (buf[3] & 0x03) == 0 && (buf[4] & 0x0F) == 0x08) {
+        wakeAcknowledged = true;
+        break;
+      }
+      delay(1);  // A stuck-low IRQ must not spin while waiting for the reply.
+    }
+    if (wakeStatus != 0)
+      LOG_ERR("INPUT", "Picco touch power-on write failed: %u", wakeStatus);
+    else if (!wakeAcknowledged)
+      LOG_ERR("INPUT", "Picco touch power-on acknowledgment missing; continuing touch probe");
+    else
+      LOG_INF("INPUT", "Picco touch power-on acknowledged");
+
     // PIP GET_SYSINFO (as documented by Linux cyttsp5): sensing data starts at
     // byte 33; byte 50 is max_num_of_tch_per_refresh_cycle. Query the panel's
     // configuration rather than assuming the controller family's finger limit.
@@ -3003,7 +3021,7 @@ void InputManager::pollFt6336u(const unsigned long now) {
   if (irq >= 0 && digitalRead(irq) != LOW && !touchPressed) return;
 #endif
 
-  if (now < touchReadAt) return;
+  if (static_cast<int32_t>(now - touchReadAt) < 0) return;
   touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
 
   uint8_t data[16] = {};
@@ -3090,12 +3108,16 @@ void InputManager::pollFt6336u(const unsigned long now) {
       touchPressedEvent = true;
       touchDownPoint = touchPoint;
       touchMovedBeyondTapSlop = false;
+      touchMovedBeyondTapReleaseSlop = false;
     }
     touchUpPoint = touchPoint;
     const int dx = static_cast<int>(touchUpPoint.x) - static_cast<int>(touchDownPoint.x);
     const int dy = static_cast<int>(touchUpPoint.y) - static_cast<int>(touchDownPoint.y);
     if (absInt(dx) > TOUCH_TAP_SLOP_PX || absInt(dy) > TOUCH_TAP_SLOP_PX) {
       touchMovedBeyondTapSlop = true;
+    }
+    if (absInt(dx) > TOUCH_TAP_RELEASE_SLOP_PX || absInt(dy) > TOUCH_TAP_RELEASE_SLOP_PX) {
+      touchMovedBeyondTapReleaseSlop = true;
     }
     touchPressed = true;
   } else {

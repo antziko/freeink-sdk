@@ -394,8 +394,8 @@ static void expectNightGray(Ssd1677Driver& d) {
   d.setReaderRefresh(false);
 }
 
-// BOOX 2959 overlays reader AA on inverted SE0400 pages. The masks are packed
-// unmodified (MSB high, LSB low); the next page starts masked pixels opposite their target.
+// BOOX 2959 overlays reader AA on inverted SE0400 pages (MSB high, LSB low);
+// the next page starts masked pixels opposite their target.
 static void expectNightGray2677(Ssd2677Driver& s) {
   FreeInkDisplay display(1, 2, 3, 4, 5, 6);
   display._driver = &s;
@@ -427,6 +427,170 @@ static void expectNightGray2677(Ssd2677Driver& s) {
   s.setReaderRefresh(false);
 }
 
+// SE0400 overlay AA: dark pixels (both masks) go out as code 01, the darker
+// driven row of the stock gray table; light pixels (MSB only) as code 10.
+static void expectDarkGray2677(Ssd2677Driver& s) {
+  EpdBus bus;
+  Bytes base(48000, 0xFF), lsb(48000, 0x00), msb(48000, 0x00);
+  lsb[0] = 0xF0;  // 4 px dark, then 4 px light
+  msb[0] = 0xFF;
+  s.display(bus, base.data(), nullptr, RefreshMode::Full, false);
+  s.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);
+  bus.clear();
+  s.copyGrayscaleLsb(bus, lsb.data());
+  s.copyGrayscaleMsb(bus, msb.data());
+  const Bytes* packed = nullptr;
+  for (const auto& w : bus.writes)
+    if (w.command == 0x10) packed = &w.bytes;
+  assert(packed && (*packed)[0] == 0x55 && (*packed)[1] == 0xAA && (*packed)[2] == 0x00);
+  s.displayGray(bus, base.data(), false, nullptr, false);
+  // The whole gray region is still flagged for the next B/W frame.
+  assert(s._grayPending && s._lsb[0] == 0xFF);
+  s.display(bus, base.data(), nullptr, RefreshMode::Full, false);
+}
+
+// SE0400 reader pages: base and gray in one activation with the panel's text
+// table; leaving the reader drives the gray pixels to the next frame.
+static void expectOnePassTextAa2677(Ssd2677Driver& s) {
+  EpdBus bus;
+  Bytes base(48000, 0xFF), lsb(48000, 0), msb(48000, 0), next(48000, 0xFF);
+  base[0] = 0x1F;  // 3 px black
+  lsb[0] = 0x18;   // then 2 px gray, in the base as white
+  msb[0] = 0x08;
+  s.display(bus, base.data(), nullptr, RefreshMode::Full, false);
+  assert(s.grayscaleCapabilities(GrayscaleMode::Overlay).base == GrayscaleBase::Separate);
+  s.setReaderRefresh(true);
+  assert(s.grayscaleCapabilities(GrayscaleMode::Overlay).base == GrayscaleBase::Combined);
+  bus.clear();
+  s.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);
+  s.copyGrayscaleLsb(bus, lsb.data());
+  s.copyGrayscaleMsb(bus, msb.data());
+  assert(bus.writes.empty());  // nothing presented before the combined pass
+  s.displayGray(bus, base.data(), false, nullptr, false);
+  unsigned refreshes = 0;
+  const Bytes* packed = nullptr;
+  for (const auto& w : bus.writes) {
+    refreshes += w.command == 0x12;
+    if (w.command == 0x10) packed = &w.bytes;
+    if (w.command == 0x20) assert(w.bytes == Bytes(lut_picco_se0400_text, lut_picco_se0400_text + 535));
+  }
+  // 3 px black (00), 2 px gray (01), 3 px white (11); then all white.
+  assert(refreshes == 1 && packed && (*packed)[0] == 0x01 && (*packed)[1] == 0x7F && (*packed)[2] == 0xFF);
+  assert(s._textAa.onPanel() && s._needsPowerOn);
+  {
+    auto update = base;
+    update[0] = 0x1c;
+    bus.clear();
+    assert(s.canUpdateGrayscaleWindow());
+    assert(s.displayGrayscaleWindow(bus, update.data(), 6, 0, 2, 1));
+    packed = nullptr;
+    refreshes = 0;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x10) packed = &w.bytes;
+      refreshes += w.command == 0x12;
+    }
+    assert(refreshes == 1);
+    assert(packed && (*packed)[0] == 0xaa && (*packed)[1] == 0xa0 && (*packed)[2] == 0xaa);
+    assert((s._lsb[0] & 0x18) == 0x18 && s._old[0] == 0x1c);
+    assert(s.displayGrayscaleWindow(bus, base.data(), 6, 0, 2, 1));
+  }
+  s.cleanupGrayscaleBuffers(bus, base.data());
+  s.setReaderRefresh(false);
+  bus.clear();
+  s.display(bus, next.data(), nullptr, RefreshMode::Fast, false);
+  packed = nullptr;
+  for (const auto& w : bus.writes)
+    if (w.command == 0x10) packed = &w.bytes;
+  // Black and gray pixels are both driven to the white target (01); white stays (11).
+  assert(packed && (*packed)[0] == 0x55 && (*packed)[1] == 0x7F && !s._textAa.onPanel());
+  // The first frame after a book page keeps the reader waveform.
+  for (const auto& w : bus.writes)
+    if (w.command == 0x20) assert(w.bytes == Bytes(lut_picco_se0400_fast, lut_picco_se0400_fast + 535));
+  // A skipped pass still presents the page.
+  s.setReaderRefresh(true);
+  s.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);
+  bus.clear();
+  s.cleanupGrayscaleBuffers(bus, base.data());
+  assert(!s._textAa.active() && !bus.writes.empty());
+  s.setReaderRefresh(false);
+}
+
+// DEPG0397 reader pages: one combined activation, no separate B/W base. Other
+// SSD1677 panels keep the two-pass overlay.
+static void expectOnePassTextAa(Ssd1677Driver& d, bool expected) {
+  EpdBus bus;
+  Bytes base(48000, 0xFF), lsb(48000, 0), msb(48000, 0), next(48000, 0xFF);
+  base[0] = 0x1F;  // 3 px black
+  lsb[0] = 0x18;   // then 2 px gray, in the base as white
+  msb[0] = 0x08;
+  d.display(bus, base.data(), nullptr, RefreshMode::Full, false);
+  d.setReaderRefresh(true);
+  const auto caps = d.grayscaleCapabilities(GrayscaleMode::Overlay);
+  assert((caps.base == GrayscaleBase::Combined) == expected);
+  if (!expected) {
+    d.setReaderRefresh(false);
+    return;
+  }
+  bus.clear();
+  d.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);
+  d.copyGrayscaleLsb(bus, lsb.data());
+  d.copyGrayscaleMsb(bus, msb.data());
+  assert(bus.writes.empty());  // nothing presented before the combined pass
+  d.displayGray(bus, base.data(), false, nullptr, false);
+  unsigned activations = 0;
+  for (const auto& w : bus.writes) activations += w.command == 0x20;
+  assert(activations == 1 && lastRegister(bus, 0x22) == 0xCC && d._textAa.onPanel());
+  // The panel's own table, with its voltage tail, not the X4 Pro one.
+  assert(*lastLut(bus) == Bytes(lut_picco_depg_text, lut_picco_depg_text + 105));
+  assert(lastRegister(bus, 0x2C) == lut_picco_depg_text[109]);
+  auto update = base;
+  update[0] = 0x1c;
+  bus.clear();
+  assert(d.canUpdateGrayscaleWindow());
+  assert(d.displayGrayscaleWindow(bus, update.data(), 6, 0, 2, 1));
+  activations = 0;
+  for (const auto& write : bus.writes) {
+    activations += write.command == 0x22 && write.bytes == Bytes{0xcc};
+  }
+  assert(activations == 1);
+  assert(d.displayGrayscaleWindow(bus, base.data(), 6, 0, 2, 1));
+  d.cleanupGrayscaleBuffers(bus, base.data());
+  // Leaving the reader: gray pixels are driven to the new page, black/white are differential.
+  d.setReaderRefresh(false);
+  bus.clear();
+  d.display(bus, next.data(), nullptr, RefreshMode::Fast, false);
+  const Bytes* red = nullptr;
+  for (const auto& w : bus.writes)
+    if (w.command == 0x26) red = &w.bytes;
+  assert(red && (*red)[0] == 0x07 && (*red)[1] == 0xFF);
+  assert(lastRegister(bus, 0x22) == 0xCC);  // fast refresh also powers the panel back on
+}
+
+static void expectPackedPairs(Ssd2677Driver& driver) {
+  const size_t size = driver.geometry().bufferSize;
+  Bytes high(size), low(size);
+  for (bool exclusive : {false, true}) {
+    for (unsigned start = 0; start < 65536; start += size) {
+      for (size_t i = 0; i < size; ++i) {
+        high[i] = (start + i) >> 8;
+        low[i] = start + i;
+      }
+      EpdBus bus;
+      driver.sendPacked(bus, high.data(), low.data(), exclusive);
+      assert(bus.writes.size() == 1 && bus.writes[0].command == 0x10);
+      const auto& packed = bus.writes[0].bytes;
+      assert(packed.size() == size * 2);
+      for (size_t i = 0; i < size; ++i) {
+        uint16_t expected = 0;
+        const uint8_t hi = exclusive ? high[i] & ~low[i] : high[i];
+        for (int bit = 7; bit >= 0; --bit)
+          expected = (expected << 2) | (((hi >> bit) & 1) << 1) | ((low[i] >> bit) & 1);
+        assert(packed[i * 2] == expected >> 8 && packed[i * 2 + 1] == (expected & 255));
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const char* which = argc > 1 ? argv[1] : "yrd";
   static const uint8_t yrd[10] = {0xCA, 0xFE, 0x00, 0x16, 0x77, 0x02, 0x10, 0x01, 0x00, 0x91};
@@ -442,6 +606,7 @@ int main(int argc, char** argv) {
     FreeInkDisplay display(1, 2, 3, 4, 5, 6);
     const int before = fakePanelCommand;
     assert(display.getControllerName() == nullptr && fakePanelCommand == before);
+    assert(display.getPanelName() == nullptr && fakePanelCommand == before);
     display.selectDriver();
     assert(!strcmp(display.getControllerName(), expected));
     const int after = fakePanelCommand;
@@ -453,11 +618,24 @@ int main(int argc, char** argv) {
     memcpy(fakePanelRev, rev, 3);
     checkController("SSD2677");
     assert(piccoProbePanel() == PiccoSe0400nqw47);
+    assert(!strcmp(FreeInkDisplay(1, 2, 3, 4, 5, 6).getPanelName(), "SE0400NQW47"));
     auto& s = static_cast<Ssd2677Driver&>(ssd2677Driver());
     assert(s.busyPolarity() == BusyPolarity::ActiveLow);
     EpdBus bus;
     s.begin(bus);
+    expectPackedPairs(s);
     assert(lastRegister(bus, 0x00) == 0x27 && lastRegister(bus, 0xE9) == 0x01);
+    if (argc > 2 && !strcmp(argv[2], "textaa")) {
+      expectOnePassTextAa2677(s);
+      std::printf("Picco se0400: one-pass text AA passed\n");
+      return 0;
+    }
+    // Stock reader table: 24-frame drives, 1-frame top-ups. Text table: black, gray, held white, white.
+    const int stockDose[] = {1, -24, 24, -1}, textDose[] = {24, 15, -1, -24};
+    for (unsigned t = 0; t < 4; ++t) {
+      assert(ssd2677LutDose(lut_picco_se0400_fast, t + 1) == stockDose[t]);
+      assert(ssd2677LutDose(lut_picco_se0400_text, t + 1) == textDose[t]);
+    }
     // Picco's final init command has no per-command wait: keep the final
     // completion wait as well as the reset wait.
     assert(bus.busyWaitWriteCounts == std::vector<size_t>({0, 12}));
@@ -465,15 +643,16 @@ int main(int argc, char** argv) {
     newFb[0] = 0x0F;  // left 4 px black, right 4 px white; old all white
     bus.clear();
     s.display(bus, newFb.data(), oldFb.data(), RefreshMode::Fast, false);
-    // First paint is forced FULL, drawn from the white seed in one pass.
+    // First paint after begin(): a clean to white with every pixel taken as
+    // black (01), then the frame as a FULL from white.
     const Bytes* data = nullptr;
     unsigned frames = 0;
     for (const auto& w : bus.writes)
       if (w.command == 0x10) {
-        ++frames;
+        if (++frames == 1) assert(w.bytes == Bytes(96000, 0x55));
         data = &w.bytes;
       }
-    assert(frames == 1 && data && data->size() == 96000);
+    assert(frames == 2 && data && data->size() == 96000);
     assert((*data)[0] == 0xAA && (*data)[1] == 0xFF);  // white->black, white->white
     const Bytes* lut = nullptr;
     for (const auto& w : bus.writes)
@@ -587,6 +766,29 @@ int main(int argc, char** argv) {
     }
     assert((imageCommands == std::vector<uint8_t>{0x04, 0x10, 0x20, 0x12, 0x02}));
     assert(s._needsInitialFull && s._needsPowerOn);
+    // Charge strip over the retained image: B/W rectangle, then restore.
+    s.requestResync(1);  // facade finishes an absolute session this way
+    {
+      Bytes strip(48000, 0xF0);
+      for (const bool restore : {false, true}) {
+        bus.clear();
+        assert(s.displayRetainedGrayscaleOverlay(bus, restore ? nullptr : strip.data(), 8, 2, 16, 3));
+        std::vector<uint8_t> commands;
+        for (const auto& w : bus.writes) {
+          commands.push_back(w.command);
+          if (w.command == 0x20) assert(w.bytes == Bytes(lut_picco_se0400_image, lut_picco_se0400_image + 535));
+          if (w.command != 0x10) continue;
+          assert(w.bytes.size() == 96000);
+          for (size_t i = 0; i < 48000; ++i) {
+            const bool inside = !restore && i / 100 >= 2 && i / 100 < 5 && i % 100 >= 1 && i % 100 < 3;
+            assert(w.bytes[2 * i] == (inside ? 0xFF : 0x1B) && w.bytes[2 * i + 1] == (inside ? 0x00 : 0x1B));
+          }
+        }
+        assert((commands == std::vector<uint8_t>{0x04, 0x10, 0x20, 0x12, 0x02}));
+      }
+      bus.clear();
+      assert(!s.displayRetainedGrayscaleOverlay(bus, strip.data(), 799, 0, 2, 1) && bus.writes.empty());
+    }
     // Each group of four exercises B->B, B->W, W->B, W->W respectively.
     Bytes prior(48000, 0x33), target(48000, 0x55);
     s.display(bus, prior.data(), nullptr, RefreshMode::Full, false);
@@ -612,8 +814,8 @@ int main(int argc, char** argv) {
     const Bytes* g = nullptr;
     for (const auto& w : bus.writes)
       if (w.command == 0x10) g = &w.bytes;
-    // px: (msb,lsb) = 11 11 01 01 | 10 10 00 00
-    assert(g && g->size() == 96000 && (*g)[0] == 0xF5 && (*g)[1] == 0xA0);
+    // px: both masks and LSB-only go out as 01, MSB-only as 10: 01 01 01 01 | 10 10 00 00
+    assert(g && g->size() == 96000 && (*g)[0] == 0x55 && (*g)[1] == 0xA0);
     s.displayGray(bus, newFb.data(), false, nullptr, false);
     for (const auto& w : bus.writes)
       if (w.command == 0x20) lut = &w.bytes;
@@ -663,6 +865,7 @@ int main(int argc, char** argv) {
     for (const auto& w : bus.writes)
       if (w.command == 0x20) assert(w.bytes == Bytes(lut_picco_se0400_full, lut_picco_se0400_full + 535));
     expectNightGray2677(s);
+    expectDarkGray2677(s);
     std::printf("Picco se0400: probe, init, packing and refresh passed\n");
     return 0;
   }
@@ -674,6 +877,12 @@ int main(int argc, char** argv) {
   // The probe issued Read User ID; an unrecognized ID goes on to CMD 0x70.
   assert(fakePanelCommand == (strcmp(which, "unknown") ? 0x2E : 0x70));
   const uint8_t variant = BoardConfig::ACTIVE.displayControllerVariant;
+  const char* panelName = FreeInkDisplay(1, 2, 3, 4, 5, 6).getPanelName();
+  const char* wantPanel = !strcmp(which, "depg")      ? "DEPG0397"
+                          : !strcmp(which, "opm")     ? "OPM040B3"
+                          : !strcmp(which, "unknown") ? nullptr
+                                                      : "YRD0426";
+  assert(wantPanel ? panelName && !strcmp(panelName, wantPanel) : panelName == nullptr);
   EpdBus bus;
   d.begin(bus);
   const Bytes gateOutput = (variant == PiccoYrd0426 || variant == PiccoDepg0397)
@@ -695,6 +904,11 @@ int main(int argc, char** argv) {
       assert(bus.writes[i].command == commands[i]);
       assert(bus.writes[i].bytes == data[i]);
     }
+  }
+  if (argc > 2 && !strcmp(argv[2], "textaa")) {
+    expectOnePassTextAa(d, variant == PiccoDepg0397);
+    std::printf("Picco %s: one-pass text AA passed\n", which);
+    return 0;
   }
   if (argc > 2 && !strcmp(argv[2], "retained")) {
     expectRetainedGrayStrip(d);
