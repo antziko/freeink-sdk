@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "../lut/Uc8279cA4Luts.h"
+#include "UcVcom.h"
 
 namespace freeink {
 namespace {
@@ -63,16 +64,17 @@ void Uc8279cA4Driver::hardwareReset(EpdBus& bus) {
 }
 
 void Uc8279cA4Driver::initController(EpdBus& bus, const Session session) {
-  // Every session uses stock V1.0.3's power and VCOM_DC settings. With the
-  // earlier B/W rails (PWR 43 00 78 78 17), static screens fuzzed while idle on
-  // hardware at every B/W VCOM_DC tried (0x24, 0x26, 0x32), on different units.
+  // Every session uses stock V1.0.3's power settings and the panel's VCOM_DC
+  // (see begin()). With the earlier B/W rails (PWR 43 00 78 78 17), static
+  // screens fuzzed while idle on hardware at every B/W VCOM_DC tried (0x24,
+  // 0x26, 0x32), on different units.
   const uint8_t panel[] = {0x3f, 0x4a};
   const uint8_t power[] = {0x03, 0x00, 0x72, 0x72};
   const uint8_t booster[] = {0x25, 0x25, 0x3c};
   const uint8_t resolution[] = {0x03, 0x00, 0x02, 0x58};  // 768x600
   const uint8_t interval[] = {0x00, 0x00, 0x00, 0x00};
   const uint8_t powerOffSequence = 0x20;
-  const uint8_t vcom = 0x32;
+  const uint8_t vcom = selectedVcom();
   const uint8_t pll = 0x0f;
   const uint8_t tcon = 0x02;
 
@@ -85,6 +87,7 @@ void Uc8279cA4Driver::initController(EpdBus& bus, const Session session) {
   bus.cmdData(CMD_RESOLUTION, resolution, sizeof(resolution));
   bus.cmdData(CMD_GATE_SOURCE_SETTING, interval, sizeof(interval));
   bus.cmdData(CMD_TCON, &tcon, 1);
+  _vcomNow = vcom;
 
   // Stock seeds the old plane white, then enables panel power.
   fillControllerRam(bus, CMD_DTM1, 0xff);
@@ -133,13 +136,19 @@ void Uc8279cA4Driver::loadFastLut(EpdBus& bus, const bool longToBlack) {
   for (uint8_t i = 0; i < 5; ++i) {
     uint8_t record[A4_UC8279C_LUT_LENGTH];
     memcpy(record, lut[i], sizeof(record));
+    if (_fastFrames != 0 && (record[1] & 0x3f) > _fastFrames) {
+      record[1] = static_cast<uint8_t>((record[1] & 0xc0) | _fastFrames);
+    }
     // The to-black record (0x23) and the VCOM record gain the extra frames.
     if (longToBlack && (i == 0 || i == 3)) record[1] = static_cast<uint8_t>(record[1] + A4_UC8279C_FAST_AFTER_UI_EXTRA_FRAMES);
     if (_darkBackground) {
       // Dark page: black that stays black gets a short black drive in place
       // of the full one, and a pixel turning black ends with a short white
       // phase.
-      if (i == 4) record[1] = static_cast<uint8_t>((record[1] & 0xc0) | A4_UC8279C_FAST_DARK_HELD_BLACK_FRAMES);
+      if (i == 4) {
+        static constexpr uint8_t kHeldFrames[6] = {A4_UC8279C_FAST_DARK_HELD_BLACK_FRAMES, 8, 4, 8, 4, 8};
+        record[1] = static_cast<uint8_t>((record[1] & 0xc0) | kHeldFrames[_darkHeldDrive]);
+      }
       if (i == 3) record[2] = static_cast<uint8_t>(0x80 | A4_UC8279C_FAST_DARK_END_WHITE_FRAMES);
     }
     bus.cmdData(static_cast<uint8_t>(CMD_LUT_VCOM + i), record, sizeof(record));
@@ -223,7 +232,19 @@ void Uc8279cA4Driver::begin(EpdBus& bus) {
   _basePending = false;
   hardwareReset(bus);
   initController(bus, Session::Bw);
+  // Stock writes a fixed 0x32, which left static pages fuzzing on later panel
+  // batches. The controller's auto-measure read 0x39-0x3C on one such unit.
+  // Measured once (about 10 s) and kept in NVS.
+  _vcom = ucMeasuredVcomDc(bus, A4_UC8279C_VCOM);
+  _vcomNow = selectedVcom();
+  bus.cmdData(CMD_VCOM_DC, &_vcomNow, 1);
   _firstRefreshPending = true;
+}
+
+// VCOM_DC for the current test mode: mode 1 (the default) is the panel's own.
+uint8_t Uc8279cA4Driver::selectedVcom() const {
+  static constexpr uint8_t kVcom[6] = {A4_UC8279C_STOCK_VCOM, 0, 0x3c, 0x46, 0x46, 0x4b};
+  return _darkHeldDrive == 1 ? _vcom : kVcom[_darkHeldDrive];
 }
 
 void Uc8279cA4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, const RefreshMode mode,
@@ -256,6 +277,14 @@ void Uc8279cA4Driver::displayBw(EpdBus& bus, const uint8_t* fb, const RefreshMod
   const bool fast = mode == RefreshMode::Fast && !_firstRefreshPending;
   const uint8_t interval = fast ? 0xd7 : 0x97;
   bus.cmdData(CMD_VCOM_DATA_INTERVAL, &interval, 1);
+  {
+    // VCOM_DC per test mode, fast pages and cleanups alike (mode A is stock 0x32).
+    const uint8_t vcom = selectedVcom();
+    if (vcom != _vcomNow) {
+      bus.cmdData(CMD_VCOM_DC, &vcom, 1);
+      _vcomNow = vcom;
+    }
+  }
   if (fast) {
     // Stock's production fast (DU) waveform.
     loadFastLut(bus, pageAfterUi);
@@ -264,12 +293,31 @@ void Uc8279cA4Driver::displayBw(EpdBus& bus, const uint8_t* fb, const RefreshMod
     // Treat it as a complete refresh.
     loadFullLut(bus);
   }
-  if (_firstRefreshPending) {
+  if (_firstRefreshPending || (!fast && _strongClean)) {
     // One full pass leaves the image held through sleep ghosting through the
     // first frame. Drive every pixel to the inverse first, then to the target.
+    // Diagnostic: cleanups do the same with _strongClean; with _kickFrames the inverse step is
+    // only a short push of the fast waveform (every pixel changes, so every one is driven).
+    const bool quick = _kickFrames != 0 && !_firstRefreshPending;
+    if (quick) {
+      const uint8_t fastInterval = 0xd7;
+      bus.cmdData(CMD_VCOM_DATA_INTERVAL, &fastInterval, 1);
+      const uint8_t* const lut[] = {A4_UC8279C_FAST_LUT_20, A4_UC8279C_FAST_LUT_21, A4_UC8279C_FAST_LUT_22,
+                                    A4_UC8279C_FAST_LUT_23, A4_UC8279C_FAST_LUT_24};
+      for (uint8_t i = 0; i < 5; ++i) {
+        uint8_t record[A4_UC8279C_LUT_LENGTH];
+        memcpy(record, lut[i], sizeof(record));
+        record[1] = static_cast<uint8_t>((record[1] & 0xc0) | _kickFrames);
+        bus.cmdData(static_cast<uint8_t>(CMD_LUT_VCOM + i), record, sizeof(record));
+      }
+    }
     writeFrame(bus, CMD_DTM1, fb);
     writeFrame(bus, CMD_DTM2, fb, /*invert=*/true);
     refresh(bus);
+    if (quick) {
+      bus.cmdData(CMD_VCOM_DATA_INTERVAL, &interval, 1);
+      loadFullLut(bus);
+    }
   }
   if (!fast && !_firstRefreshPending) {
     // In the full bank, 0x21 (white to white) and 0x24 (black to black) flash

@@ -679,8 +679,12 @@ bool FreeInkDisplay::grayAllowed() const {
   return !_inverted || (_driver && _driver->grayscaleWhileInverted());
 }
 
+// Absolute and Direct planes carry the level of every pixel as it should appear on the glass, so
+// they need no output inversion: the caller draws the night-mode page into them itself.
+bool FreeInkDisplay::planesAllowed() const { return grayAllowed() || _grayscaleMode != GrayscaleMode::Overlay; }
+
 GrayscaleCapabilities FreeInkDisplay::grayscaleCapabilities(GrayscaleMode mode) const {
-  if (!_driver || (_inverted && (mode != GrayscaleMode::Overlay || !grayAllowed()))) return {};
+  if (!_driver || (_inverted && mode == GrayscaleMode::Overlay && !grayAllowed())) return {};
   auto caps = _driver->grayscaleCapabilities(mode);
   if (!caps.supported()) return {};
   if (_inversionDirty) caps.asyncBase = false;
@@ -948,7 +952,7 @@ void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* 
     }
   } idleHookScope{_driver};
   // Inverted mode renders a crisp BW page unless the driver overlays masks on it.
-  if (!grayAllowed()) return;
+  if (!planesAllowed()) return;
   DisplayPmLock pmLock;
   syncPendingAsync();
   _shadowValid = false;
@@ -1029,16 +1033,24 @@ bool FreeInkDisplay::displayGrayscaleBase(GrayscaleMode mode, RefreshMode fallba
   // A pending inversion change needs a non-fast base, as in displayBuffer().
   // Painting it with displayBuffer() first would swap the buffers and hand
   // beginGrayscale() the previous page.
-  const bool dirtyBase =
-      !_inverted && _inversionDirty && (mode == GrayscaleMode::Overlay || caps.base == GrayscaleBase::Separate);
-  if (_inverted) displayBuffer(fallback, turnOffScreen);
+  const bool absolutePlanes = mode != GrayscaleMode::Overlay;
+  const bool dirtyBase = (!_inverted || absolutePlanes) && _inversionDirty &&
+                         (mode == GrayscaleMode::Overlay || caps.base == GrayscaleBase::Separate);
+  if (_inverted && !absolutePlanes) displayBuffer(fallback, turnOffScreen);
   if (dirtyBase && fallback == FAST_REFRESH) fallback = HALF_REFRESH;
   DisplayPmLock pmLock;
   syncPendingAsync();
   _shadowValid = false;
   _grayPassFailed = false;
-  // The inverted B/W base is already on the panel; only its masks follow.
-  if (!_inverted) _driver->beginGrayscale(_bus, frameBuffer, mode, toInternal(fallback), turnOffScreen);
+  if (!_inverted) {
+    _driver->beginGrayscale(_bus, frameBuffer, mode, toInternal(fallback), turnOffScreen);
+  } else if (absolutePlanes) {
+    // A separate base is painted from the frame as the glass shows it.
+    invertBytes(frameBuffer, bufferSize);
+    _driver->beginGrayscale(_bus, frameBuffer, mode, toInternal(fallback), turnOffScreen);
+    invertBytes(frameBuffer, bufferSize);
+  }
+  // Otherwise the inverted B/W base is already on the panel; only its masks follow.
   if (dirtyBase) _inversionDirty = false;
   _grayscaleMode = mode;
   _grayRows[0] = _grayRows[1] = 0;
@@ -1102,7 +1114,7 @@ void FreeInkDisplay::preconditionGrayscale(uint16_t x, uint16_t y, uint16_t w, u
 }
 
 void FreeInkDisplay::copyGrayscaleLsbBuffers(const uint8_t* lsbBuffer) {
-  if (!grayAllowed()) return;
+  if (!planesAllowed()) return;
   DisplayPmLock pmLock;
   syncPendingAsync();
   if (!acceptGrayscaleRows(0, lsbBuffer, 0, getDisplayHeight())) return;
@@ -1110,7 +1122,7 @@ void FreeInkDisplay::copyGrayscaleLsbBuffers(const uint8_t* lsbBuffer) {
 }
 
 void FreeInkDisplay::copyGrayscaleMsbBuffers(const uint8_t* msbBuffer) {
-  if (!grayAllowed()) return;
+  if (!planesAllowed()) return;
   DisplayPmLock pmLock;
   syncPendingAsync();
   if (!acceptGrayscaleRows(1, msbBuffer, 0, getDisplayHeight())) return;
@@ -1118,7 +1130,7 @@ void FreeInkDisplay::copyGrayscaleMsbBuffers(const uint8_t* msbBuffer) {
 }
 
 void FreeInkDisplay::writeGrayscalePlaneStrip(GrayPlane plane, const uint8_t* rows, uint16_t yStart, uint16_t numRows) {
-  if (!grayAllowed()) return;
+  if (!planesAllowed()) return;
   if (!acceptGrayscaleRows(plane == GRAY_PLANE_LSB ? 0 : 1, rows, yStart, numRows)) return;
   // Overlay passes skip the row accounting above; drivers copy by yStart unchecked.
   if (!rows || !numRows || yStart >= displayHeight || numRows > displayHeight - yStart) return;
@@ -1144,12 +1156,13 @@ bool FreeInkDisplay::supportsStripGrayscale() const { return grayscaleCapabiliti
 bool FreeInkDisplay::combinesGrayscaleBase() const { return grayscaleCapabilities().base == GrayscaleBase::Combined; }
 
 void FreeInkDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) {
+  const bool planePass = _grayscaleMode != GrayscaleMode::Overlay;
   cancelGrayscalePass();
   DisplayPmLock pmLock;
   syncPendingAsync();
   if (!_inverted) {
     _driver->cleanupGrayscaleBuffers(_bus, bwBuffer);
-  } else if (grayAllowed()) {
+  } else if (grayAllowed() || planePass) {
     // The driver retains the frame as its next differential baseline.
     invertBytes(const_cast<uint8_t*>(bwBuffer), bufferSize);
     _driver->cleanupGrayscaleBuffers(_bus, bwBuffer);
@@ -1212,8 +1225,16 @@ void FreeInkDisplay::setReaderRefresh(const bool reading) {
   if (_driver) _driver->setReaderRefresh(reading);
 }
 
+void FreeInkDisplay::setFastFrames(const uint8_t frames) {
+  if (_driver) _driver->setFastFrames(frames);
+}
+
 void FreeInkDisplay::setOverlayFullTone(const bool fullTone) {
   if (_driver) _driver->setOverlayFullTone(fullTone);
+}
+
+void FreeInkDisplay::setDarkHeldDrive(const uint8_t mode) {
+  if (_driver) _driver->setDarkHeldDrive(mode);
 }
 
 void FreeInkDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {

@@ -44,7 +44,19 @@ class Uc8279cA4Driver : public PanelDriver {
   bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
   void setReaderRefresh(bool reading) override { _readerRefresh = reading; }
   void setOverlayFullTone(bool fullTone) override { _fullTone = fullTone; }
+  // Stock fast pages drive 36 data frames under a 50-frame VCOM record; a cap trims both.
+  void setFastFrames(uint8_t frames) override { _fastFrames = frames < 64 ? frames : 0; }
   void setBackgroundHint(bool darkBackground) override { _darkBackground = darkBackground; }
+  // Diagnostic modes. Bits 0-3: held-black frames on dark fast pages / VCOM_DC for every refresh.
+  // 0: 8/0x32 (stock)  1: 8/0x3c  2: 4/0x3c  3: 8/0x46  4: 4/0x46  5: 8/0x4b
+  // Bits 5-7: cleanup. 0: one pass. 1: every pixel first driven to its inverse (full waveform),
+  // then the target. 2-4: the inverse step as a short push of kKickFrames[] frames instead.
+  void setDarkHeldDrive(uint8_t mode) override {
+    _darkHeldDrive = (mode & 0x0f) < 6 ? (mode & 0x0f) : 1;
+    const uint8_t clean = mode >> 5;
+    _strongClean = clean >= 1 && clean <= 4;
+    _kickFrames = clean >= 2 && clean <= 4 ? kKickFrames[clean - 2] : 0;
+  }
   // Runs during a Gray3 page-turn waveform, where the CPU otherwise only
   // polls BUSY for about 0.6 s. Cleared by every display() and displayGray().
   void setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) override {
@@ -93,7 +105,16 @@ class Uc8279cA4Driver : public PanelDriver {
   bool _readerRefresh = false;  // the host is presenting book pages
   bool _fullTone = false;       // overlay pages keep both gray levels
   bool _darkBackground = false;  // the facade renders inverted frames
-  bool _uiShown = false;        // a B/W paint that was not a book page is on the panel
+  uint8_t _vcomNow = 0x32;        // VCOM_DC last written
+  // The panel's VCOM_DC, auto-measured in begin(); A4_UC8279C_VCOM when that fails.
+  uint8_t _vcom = 0x3c;
+  uint8_t selectedVcom() const;
+  uint8_t _darkHeldDrive = 1;     // diagnostic, see setDarkHeldDrive
+  bool _strongClean = false;
+  uint8_t _kickFrames = 0;
+  uint8_t _fastFrames = 0;  // 0: full-waveform inverse step
+  static constexpr uint8_t kKickFrames[3] = {8, 14, 24};
+  bool _uiShown = false;          // a B/W paint that was not a book page is on the panel
   bool _redriveAfterGray = false;  // re-drive all target pixels after AA, using the requested waveform
   // begin() seeds DTM1 white, but after a reflash/reset the glass holds the
   // previous UI, so a white-assumed diff leaves it ghosting through the first

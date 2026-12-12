@@ -42,6 +42,10 @@ constexpr uint8_t A4_UC8279C_FAST_AFTER_UI_EXTRA_FRAMES = 12;
 // drives white for the end-white frames after its black ones.
 constexpr uint8_t A4_UC8279C_FAST_DARK_HELD_BLACK_FRAMES = 8;
 constexpr uint8_t A4_UC8279C_FAST_DARK_END_WHITE_FRAMES = 1;
+// VCOM_DC: stock V1.0.3 sets 0x32; every refresh runs at 0x3c, where black holds and
+// ghosting clears better (device-tested 0x32-0x4b: 0x3c and up look alike).
+constexpr uint8_t A4_UC8279C_STOCK_VCOM = 0x32;
+constexpr uint8_t A4_UC8279C_VCOM = 0x3c;
 
 // Stock 4-gray image waveform: five 42-byte records loaded to 0x20-0x24, the
 // "Factory B" profile of stock V1.0.3 (byte-identical in v1.3.0). Absolute

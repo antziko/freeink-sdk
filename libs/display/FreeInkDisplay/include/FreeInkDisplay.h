@@ -297,6 +297,10 @@ class FreeInkDisplay {
   void setReaderRefresh(bool reading);
   // True asks overlay passes for every gray level (see PanelDriver::setOverlayFullTone).
   void setOverlayFullTone(bool fullTone);
+  // Diagnostic: see PanelDriver::setFastFrames.
+  void setFastFrames(uint8_t frames);
+  // Diagnostic: see PanelDriver::setDarkHeldDrive.
+  void setDarkHeldDrive(uint8_t mode);
   // One-shot work to run while the next display call's page-turn waveform
   // drives the panel; it lasts for that one call. It must not touch the
   // display or write its frame buffer, and runs with the caller's locks held
@@ -506,6 +510,7 @@ class FreeInkDisplay {
   bool _inverted = false;
   // Overlay grayscale passes are allowed in the current polarity.
   bool grayAllowed() const;
+  bool planesAllowed() const;
   bool _inversionDirty = false;
 
   // Runtime display geometry (seeded from the driver at begin()).

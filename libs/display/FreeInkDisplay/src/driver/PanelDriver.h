@@ -224,6 +224,10 @@ class PanelDriver {
   // True asks overlay passes for every gray level the masks carry, where a
   // driver otherwise renders them with fewer levels in less time.
   virtual void setOverlayFullTone(bool fullTone) { (void)fullTone; }
+  // Diagnostic: panel drive test modes (driver-defined; 0 is the driver's default).
+  virtual void setDarkHeldDrive(uint8_t mode) { (void)mode; }
+  // Diagnostic: cap on the fast waveform's frame count (0 keeps the driver's own).
+  virtual void setFastFrames(uint8_t frames) { (void)frames; }
   // One-shot host work to run while a page-turn waveform drives the panel,
   // when the CPU would otherwise only poll BUSY. The hook lasts for exactly one
   // display call: set it right before display() or displayGray(); a driver
